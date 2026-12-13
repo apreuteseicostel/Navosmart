@@ -25,8 +25,14 @@ assert(qml.includes('v = levelStrength(v)'), 'echogram raster must apply levels'
 assert(qml.includes('levelStrength(Math.max(0, Math.min(1, (value - noiseFloor) * gain)))'), 'live echo must use the same levels');
 assert(qml.includes('levelLow, levelHigh].join(":")'), 'raster cache key must include both levels');
 assert(qml.includes('onLevelLowChanged: repaint()') && qml.includes('onLevelHighChanged: repaint()'), 'redraw on level changes');
-assert(qml.includes('onBottomColumnReady(sequence,depth)') && qml.includes('root.captureGeoChart(); root.pushHistory()'), 'live source and bottom updates preserved');
+assert(qml.includes('onBottomColumnReady(sequence,depth)') && qml.includes('function onEchoSamplesChanged() { root.onChartColumnReceived() }'), 'live source and bottom updates preserved');
 
+const snapshot = {latitude:52,longitude:-2};
+const calls = [];
+const root = {columnGpsSnapshot(){calls.push('gps');return snapshot},
+  captureGeoChart(...args){calls.push(args)}, pushHistoryWithSnapshot(...args){calls.push(args)}};
+qmlFn('onChartColumnReceived',{root,Date:{now:()=>1234}})();
+assert.deepEqual(calls,['gps',[snapshot,1234],[snapshot,1234]]);
 const ctx = {levelLow: 0, levelHigh: 100, dayPalette: false, amberPalette: false, gain: 1, noiseFloor: .10, noiseFilterEnabled: false};
 const strength = qmlFn('levelStrength', ctx);
 const close = (a,b) => assert(Math.abs(a-b)<1e-10, a + ' != ' + b);

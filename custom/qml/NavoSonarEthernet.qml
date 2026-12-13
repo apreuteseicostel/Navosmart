@@ -80,7 +80,7 @@ QtObject {
  readonly property bool nativeChannelReady: chartBridge.channelReady
  readonly property bool nativeCapacityFull: chartBridge.capacityFull
  property var vehicle
- property int rxBytes: 0
+ property double rxBytes: 0
  property int rxChunks: 0
  readonly property int nativeChartRecords: chartBridge.recordCount
  readonly property int nativeChartRejected: chartBridge.rejectedColumns
@@ -146,7 +146,7 @@ QtObject {
   id: transportObject
   onConnectedChanged: if(!connected && !root.replayMode) { root.lastDepthMs=0; root.lastEchoMs=0; decoderObject.reset() }
   onEndpointChanged: { recorderObject.stop(); decoderObject.reset(); chartBridge.setConnectionEndpoint(host,port,udp) }
-  onBytesReceived: function(data){ if(root.replayMode)return; root.rxBytes += data.length; root.rxChunks += 1;
+  onBytesReceived: function(data){ if(root.replayMode)return; root.rxBytes += (data.byteLength !== undefined ? data.byteLength : data.length); root.rxChunks += 1;
    var v=root.vehicle
    var valid=root.liveGpsReady()
    recorderObject.append(data,valid?v.coordinate.latitude:NaN,valid?v.coordinate.longitude:NaN,
