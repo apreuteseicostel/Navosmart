@@ -58,9 +58,14 @@ Item {
     property var bathymetryCells: []
     property var nativeSurfaceMesh: ({})
     property var nativeSurfaceBridge: null
+    // Experimental Kogger isobaths are computed only for the live native Dataset.
+    readonly property bool nativeIsobathsEnabled: !!nativeSurfaceBridge && !!nativeSurfaceBridge.isobathsEnabled
+    readonly property bool nativeIsobathsAvailable: !!nativeSurfaceBridge && !recordedReplay && !replayPreview
     readonly property bool nativeSurfaceReady: !!nativeSurfaceMesh && nativeSurfaceMesh.version===1 && !!nativeSurfaceMesh.indices && nativeSurfaceMesh.indices.length>=3 && nativeSurfaceMesh.indices.length<=49152 && !!nativeSurfaceMesh.vertices && nativeSurfaceMesh.vertices.length<=8192
     property bool replayPreview: false
     property var replayTrack: []
+    property var replayCursorCoordinate: QtPositioning.coordinate()
+    property int replayCursorColumn: 0
     property bool routeActive: false
     property var routeStops: []
     property bool routeReturnsHome: true
@@ -71,14 +76,19 @@ Item {
         property bool fishVisible:true
     }
     function followReplay() {
-        if (!replayPreview || !replayTrack.length) return
+        if (!replayPreview) return
+        var selection = replayCursorCoordinate && replayCursorCoordinate.isValid
+            ? replayCursorCoordinate
+            : (replayTrack.length ? replayTrack[replayTrack.length-1] : QtPositioning.coordinate())
+        if (!selection.isValid) return
         if (!initialCenterApplied || autoFollowBoat) {
-            liveMap.center = replayTrack[replayTrack.length-1]
+            liveMap.center = selection
             if (!initialCenterApplied) liveMap.zoomLevel = lakeZoomLevel
             initialCenterApplied = true
         }
     }
     onReplayTrackChanged: followReplay()
+    onReplayCursorCoordinateChanged: followReplay()
     onReplayPreviewChanged: { resetVisualPosition(); initialCenterApplied=false; if(replayPreview) followReplay(); else centerOnBoatOnce() }
     property bool bathymetryHDEnabled: false
     property var baitingController
@@ -96,6 +106,40 @@ Item {
     property bool headingUp: false
     property bool rulerMode: false
     property bool mapLayerMenuOpen: false
+    // Controls stay out of the satellite image until the finger touches the
+    // 28px edge strip or a pointer hovers there. Each side hides independently.
+    property bool mapLeftControlsVisible: false
+    property bool mapRightControlsVisible: false
+    function revealMapLeftControls() {
+        mapLeftControlsVisible = true
+        mapLeftHideTimer.restart()
+    }
+    function revealMapRightControls() {
+        mapRightControlsVisible = true
+        mapRightHideTimer.restart()
+    }
+    Timer {
+        id: mapLeftHideTimer
+        interval: 1000
+        repeat: false
+        onTriggered: {
+            if (mapLeftEdge.containsMouse || mapLeftButtonsHover.hovered || layersPopup.visible
+                    || (root.activeHelpButton && root.activeHelpButton.down
+                        && root.activeHelpButton.parent === mapControls)) restart()
+            else root.mapLeftControlsVisible = false
+        }
+    }
+    Timer {
+        id: mapRightHideTimer
+        interval: 1000
+        repeat: false
+        onTriggered: {
+            if (mapRightEdge.containsMouse || mapRightButtonsHover.hovered
+                    || (root.activeHelpButton && root.activeHelpButton.down
+                        && root.activeHelpButton.parent === rightMapControls)) restart()
+            else root.mapRightControlsVisible = false
+        }
+    }
     property bool showStatusHint: true
     property var rulerPoints: []
     // Inject the same GNSS-first visual heading used by Dashboard, including
@@ -391,10 +435,23 @@ Item {
             opacity: root.positionFresh && isFinite(root.boatHeadingDeg) ? 1 : 0.45
             Behavior on rotation { RotationAnimation { duration:240; direction:RotationAnimation.Shortest } }
             NavoBoatVisual { anchors.fill: parent }
+            // With no confirmed dual-antenna yaw, the boat marker must not
+            // silently imply NORTH merely because invalid rotation is 0.
+            Label {
+                objectName: "navoHeadingUnavailableMarker"
+                anchors.horizontalCenter: parent.horizontalCenter
+                anchors.verticalCenter: parent.verticalCenter
+                visible: root.positionFresh && !isFinite(root.boatHeadingDeg)
+                text: "?"
+                font.pixelSize: 24; font.bold: true
+                color: "#ffe28d"
+                rotation: -parent.rotation
+            }
             Label {
                 anchors.top: parent.bottom; anchors.horizontalCenter: parent.horizontalCenter
-                visible: !root.positionFresh
-                text: "GPS vechi"; color: "#ffd166"; font.pixelSize: 10
+                visible: !root.positionFresh || !isFinite(root.boatHeadingDeg)
+                text: !root.positionFresh ? "GPS vechi" : "HEADING --"
+                color: "#ffd166"; font.pixelSize: 10
                 rotation: -parent.rotation
             }
         }
@@ -408,9 +465,34 @@ Item {
     }
     MapPolyline {
         parent: liveMap
-        visible: root.replayPreview && layerSettings.trackVisible
+        objectName: "navoIndexedKlfGpsRoute"
+        visible: root.replayPreview && layerSettings.trackVisible && root.replayTrack.length > 1
         path: root.replayTrack
         line.width: 3; line.color: "#21b7ff"
+        Component.onCompleted: liveMap.addMapItem(this)
+        Component.onDestruction: liveMap.removeMapItem(this)
+    }
+    MapQuickItem {
+        objectName: "navoIndexedKlfSelectedGps"
+        parent: liveMap
+        visible: root.replayPreview && root.replayCursorCoordinate &&
+                 root.replayCursorCoordinate.isValid
+        coordinate: visible ? root.replayCursorCoordinate : QtPositioning.coordinate()
+        z: 950
+        anchorPoint.x: 17; anchorPoint.y: 17
+        sourceItem: Rectangle {
+            width: 34; height: 34; radius: 17
+            color: "#a10b2839"
+            border.color: "#ffd34e"; border.width: 2
+            Label {
+                anchors.centerIn: parent
+                text: "▶"; font.pixelSize: 15; color: "#ffd34e"
+            }
+            ToolTip.visible: selectedHover.hovered
+            ToolTip.text: "Poziție GPS din KLF" +
+                (root.replayCursorColumn > 0 ? " • cadru " + root.replayCursorColumn : "")
+            HoverHandler { id: selectedHover }
+        }
         Component.onCompleted: liveMap.addMapItem(this)
         Component.onDestruction: liveMap.removeMapItem(this)
     }
@@ -450,6 +532,12 @@ Item {
         surface: root.nativeSurfaceMesh
         nativeBridge: root.nativeSurfaceBridge
         active: root.bathymetryHDEnabled && root.nativeSurfaceReady
+    }
+    NavoNativeIsobathsOverlay {
+        map: liveMap
+        geometry: root.nativeSurfaceBridge ? root.nativeSurfaceBridge.nativeIsobaths : ({})
+        active: root.nativeIsobathsAvailable && root.nativeIsobathsEnabled &&
+                root.bathymetryHDEnabled && root.nativeSurfaceReady
     }
     NavoBathymetryHDOverlay {
         map: liveMap
@@ -684,7 +772,12 @@ Item {
     component HelpTool: Button {
         id: helpButton
         hoverEnabled:true
-        onPressed: { root.activeHelpButton=helpButton;toolHelpTimer.restart() }
+        onPressed: {
+            root.activeHelpButton=helpButton
+            toolHelpTimer.restart()
+            if (helpButton.parent === mapControls) root.revealMapLeftControls()
+            else if (helpButton.parent === rightMapControls) root.revealMapRightControls()
+        }
         ToolTip {
             id: localHelp
             parent: helpButton
@@ -725,10 +818,44 @@ Item {
             Label { anchors.centerIn:parent;text:root.rectangleDimensionsText();color:"white";font.bold:true;font.pixelSize:12 }
         }
     }
+    // The narrow edge strips accept touch and hover; the central map remains
+    // untouched and can still pan/zoom normally.
+    MouseArea {
+        id: mapLeftEdge
+        objectName: "mapLeftEdgeReveal"
+        anchors.left: parent.left
+        anchors.top: parent.top
+        anchors.bottom: parent.bottom
+        width: 28
+        z: 199
+        hoverEnabled: true
+        onEntered: root.revealMapLeftControls()
+        onPressed: root.revealMapLeftControls()
+        onPositionChanged: root.revealMapLeftControls()
+    }
+    MouseArea {
+        id: mapRightEdge
+        objectName: "mapRightEdgeReveal"
+        anchors.right: parent.right
+        anchors.top: parent.top
+        anchors.bottom: parent.bottom
+        width: 28
+        z: 199
+        hoverEnabled: true
+        onEntered: root.revealMapRightControls()
+        onPressed: root.revealMapRightControls()
+        onPositionChanged: root.revealMapRightControls()
+    }
     Column {
         id: mapControls
+        objectName: "mapLeftFloatingTools"
+        visible: root.mapLeftControlsVisible
         anchors.left:parent.left; anchors.top:parent.top; anchors.margins:10
         spacing:5; z:200
+        HoverHandler {
+            id: mapLeftButtonsHover
+            onHoveredChanged: if (hovered) root.revealMapLeftControls()
+        }
         property int controlSize:44
         component MapTool: HelpTool {
             Accessible.name: ToolTip.text
@@ -745,13 +872,25 @@ Item {
         MapTool { objectName:"mapFitMission";text:"CTR"; iconSource:root.canFitMission ? "qrc:/qml/NavoSmart/icons/route.svg" : "qrc:/qml/NavoSmart/icons/center.svg";font.pixelSize:10;Accessible.name:root.canFitMission ? "Încadrează întregul traseu" : "Resetează vederea hărții";ToolTip.text:Accessible.name;onClicked:root.canFitMission ? root.fitMission() : root.resetView() }
     }
     Column {
+        id: rightMapControls
+        objectName: "mapRightFloatingTools"
+        visible: root.mapRightControlsVisible
         anchors.right:parent.right; anchors.top:parent.top; anchors.rightMargin:10; anchors.topMargin:10; spacing:5; z:200
+        HoverHandler {
+            id: mapRightButtonsHover
+            onHoveredChanged: if (hovered) root.revealMapRightControls()
+        }
         property int controlSize:44
         component RightTool: HelpTool {
             Accessible.name: ToolTip.text
             property url iconSource: ""
             width:44;height:44;padding:0;font.pixelSize:18;font.bold:true
-            background:Rectangle { radius:8;color:"#800d1722";border.color:"#8027394b" }
+            background: Rectangle {
+                radius: 8
+                color: parent.checked ? "#c0185366" : parent.down ? "#ac164963" : "#800d1722"
+                border.color: parent.checked ? "#35def2" : "#8027394b"
+                border.width: parent.checked ? 2 : 1
+            }
             contentItem:Image { anchors.centerIn:parent;width:23;height:23;source:parent.iconSource;fillMode:Image.PreserveAspectFit }
         }
         RightTool { text:"MAP"; iconSource:"qrc:/qml/NavoSmart/icons/map.svg";font.pixelSize:11;checkable:true;checked:root.bathymetryHDEnabled;ToolTip.text:root.bathymetryHDEnabled?"Ascunde batimetria HD":"Afișează batimetria HD";onClicked:root.toggleMapLayer() }
@@ -786,6 +925,41 @@ Item {
             CheckBox{text:"Traseu planificat / Area Scan";palette.windowText:"white";checked:layerSettings.plannedVisible;onToggled:layerSettings.plannedVisible=checked}
             CheckBox{text:"Marcaje sonar";palette.windowText:"white";checked:layerSettings.fishVisible;onToggled:layerSettings.fishVisible=checked}
             CheckBox{text:"Batimetrie HD";palette.windowText:"#e9f2fa";checked:root.bathymetryHDEnabled;onToggled:root.bathymetryHDEnabled=checked}
+            CheckBox {
+                objectName: "nativeIsobathsToggle"
+                text: "Curbe de nivel Kogger (experimental)"
+                palette.windowText: "#e9f2fa"
+                enabled: root.nativeIsobathsAvailable
+                checked: root.nativeIsobathsEnabled
+                onToggled: if(root.nativeIsobathsAvailable)root.nativeSurfaceBridge.setIsobathsEnabled(checked)
+            }
+            RowLayout {
+                Layout.fillWidth: true
+                enabled: root.nativeIsobathsAvailable && root.nativeIsobathsEnabled
+                Label { text:"Pas curbe:";color:"#e9f2fa";font.pixelSize:12 }
+                ComboBox {
+                    id: isobathsStep
+                    objectName: "nativeIsobathsStep"
+                    Layout.fillWidth: true
+                    model: ["0.5 m","1 m","2 m","5 m"]
+                    currentIndex: !root.nativeSurfaceBridge ? 1 :
+                        (root.nativeSurfaceBridge.isobathsStepMeters===0.5 ? 0 :
+                         root.nativeSurfaceBridge.isobathsStepMeters===2 ? 2 :
+                         root.nativeSurfaceBridge.isobathsStepMeters===5 ? 3 : 1)
+                    onActivated: function(index) {
+                        if(root.nativeIsobathsAvailable)
+                            root.nativeSurfaceBridge.setIsobathsStepMeters([0.5,1,2,5][index])
+                    }
+                }
+            }
+            Label {
+                visible: root.nativeIsobathsEnabled
+                Layout.fillWidth: true
+                wrapMode: Text.WordWrap
+                color: "#9db2c5"
+                font.pixelSize: 10
+                text: "Doar pe batimetria nativă live, cu GPS valid. Nu influențează navigația."
+            }
             Button{text:"Salvează zona offline";onClicked:{var region=root.offlineRegion();layersPopup.close();root.offlineMapsRequested(region)}}
             Button{text:"Închide";onClicked:layersPopup.close()}
         }

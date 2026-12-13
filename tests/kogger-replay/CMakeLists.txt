@@ -40,6 +40,12 @@ target_link_libraries(navo-native-surface PRIVATE Qt6::Core Qt6::Gui)
 add_executable(navo-native-surface-view native-surface-view.cpp)
 target_link_libraries(navo-native-surface-view PRIVATE Qt6::Quick Qt6::Qml)
 
+add_executable(navo-native-isobaths native-isobaths.cpp)
+target_link_libraries(navo-native-isobaths PRIVATE Qt6::Core Qt6::Gui)
+
+add_executable(navo-native-3d native-3d.cpp ../../custom/src/NavoBathymetryMesh.cc ../../custom/src/NavoBathymetryMesh.h)
+target_link_libraries(navo-native-3d PRIVATE Qt6::Core Qt6::Gui)
+
 add_executable(navo-servo-feedback servo-feedback.cpp)
 target_link_libraries(navo-servo-feedback PRIVATE Qt6::Gui Qt6::Qml)
 
@@ -51,3 +57,9 @@ target_link_libraries(navo-replay-pacing PRIVATE Qt6::Core)
 
 add_executable(navo-sonar-recording recording.cpp ../../custom/src/NavoKoggerRecorder.cc ../../custom/src/NavoKoggerRecorder.h ../../custom/src/NavoKoggerReplay.cc ../../custom/src/NavoKoggerReplay.h)
 target_link_libraries(navo-sonar-recording PRIVATE Qt6::Core)
+
+# Indexed full-file KLF test, including random column access without replay seek.
+add_executable(navo-kogger-index-view replay-seek.cpp
+    ../../custom/src/NavoKoggerReplay.cc ../../custom/src/NavoKoggerReplay.h
+    ../../custom/src/NavoKoggerDecoder.cc ../../custom/src/NavoKoggerDecoder.h)
+target_link_libraries(navo-kogger-index-view PRIVATE Qt6::Core)

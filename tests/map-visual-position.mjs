@@ -43,7 +43,8 @@ test('Raw input unchanged and visual binding isolated from controllers',()=>{
  assert.match(map,/id: navoBoatMarker[\s\S]*?coordinate: root.displayCoordinate/);
  assert.match(map,/boatCoordinate:root.vehicle \? root.vehicle.coordinate : null/);
  assert.match(map,/center: visible \? root.vehicle.coordinate : QtPositioning.coordinate\(\)/);
- assert.match(map,/text: "GPS vechi"/);
+ assert.match(map,/text: !root\.positionFresh \? "GPS vechi" : "HEADING --"/);
+ assert.match(map,/objectName: "navoHeadingUnavailableMarker"/);
 });
 
 // Keep native mesh geometry reusable when only map.center moves. Zoom,
@@ -93,7 +94,10 @@ test('Map source uses pan reuse and actual track incremental Qt path updates',()
  const cmake=fs.readFileSync('custom/CMakeLists.txt','utf8');
  assert.match(source,/import "NavoMapProjection\.js" as MapPan/);
  assert.match(source,/onCenterChanged\(\)\{root\.invalidateProjection\(true,true\)\}/);
- assert.match(source,/MapPan\.translateProjected\(root\.projected,offset\)/);
+ assert.match(source,/var pan=\{x:0,y:0\}/);
+ assert.match(source,/else pan=offset/);
+ assert.match(source,/ctx\.moveTo\(a\.x\+pan\.x,a\.y\+pan\.y\)/);
+ assert.doesNotMatch(source,/MapPan\.translateProjected\(root\.projected,offset\)/);
  assert.match(source,/root\.projectedView=root\.currentMapView\(\)/);
  assert.match(track,/actualTrack\.addCoordinate\(c\)/);
  assert.match(track,/function appendTrackCoordinate\(c\)/);

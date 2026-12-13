@@ -254,13 +254,249 @@ test('PRO captures every source column with its own metadata during a burst',()=
   assert.equal(c.history[0].samples[1],.8);assert.equal(c.history[1].offset,2);
   c.paused=true;source.chartRangeMeters=20;c.pushHistory();assert.equal(c.history.length,2);
 });
+test('Sonar rejects missing/null/coerced coordinates and depth before batimetry',()=>{
+ const c=context('NavoSonarMapping.qml',{bottomHardness:NaN,bottomEchoStrength:NaN,
+   scanning:true,paused:false,sonarConnected:true,rawSamples:[],trackCoordinates:[],
+   QtPositioning:{coordinate:coord}});
+ const malformed=[
+   {lat:null,lon:0,depth:2},{lat:52,lon:null,depth:2},
+   {lat:undefined,lon:0,depth:2},{lat:52,lon:undefined,depth:2},
+   {lat:'52',lon:0,depth:2},{lat:52,lon:'0',depth:2},
+   {lat:false,lon:0,depth:2},{lat:52,lon:true,depth:2},
+   {lat:52,lon:0,depth:'2'},{lat:52,lon:0,depth:true},
+   {lat:52,lon:0,depth:undefined},{lat:52,lon:0,depth:Infinity},
+   {lat:52,lon:0,depth:0},{lat:91,lon:0,depth:2},
+ ];
+ for(const sample of malformed)c.ingestSample(sample);
+ assert.equal(c.rawSamples.length,0);
+ assert.equal(c.trackCoordinates.length,0);
+ c.ingestSample({lat:0,lon:0,depth:2,time:1000});
+ assert.equal(c.rawSamples.length,1);
+ assert.equal(c.rawSamples[0].lat,0);assert.equal(c.rawSamples[0].lon,0);
+ assert.equal(c.rawSamples[0].time,1000);
+});
+
+test('Live sonar GPS gate prevents mapping from stale/lost H743 position',()=>{
+ const vehicle={coordinate:coord(52,-1),gps:{lock:{rawValue:3}},
+   vehicleLinkManager:{communicationLost:false}};
+ const c=context('NavoSonarEthernet.qml',{vehicle,replayMode:false});
+ assert.equal(c.liveGpsReady(),true);
+ vehicle.gps.lock.rawValue=2;assert.equal(c.liveGpsReady(),false);
+ vehicle.gps.lock.rawValue=NaN;assert.equal(c.liveGpsReady(),false);
+ vehicle.gps.lock.rawValue=3;vehicle.vehicleLinkManager.communicationLost=true;
+ assert.equal(c.liveGpsReady(),false);
+ vehicle.vehicleLinkManager.communicationLost=false;vehicle.coordinate={isValid:true,latitude:null,longitude:0};
+ assert.equal(c.liveGpsReady(),false);
+ vehicle.coordinate=coord(52,-1);c.replayMode=true;assert.equal(c.liveGpsReady(),false);
+ const source=fs.readFileSync(path.join(dir,'NavoSonarEthernet.qml'),'utf8');
+ assert(source.includes('root.lastEchoMs-root.lastDepthMs>1500 || !root.liveGpsReady()'));
+ assert(source.includes('var valid=root.liveGpsReady()'));
+});
+
+test('PRO stores a single host-receive GPS and timestamp per actual CHART column',()=>{
+ let now=1000;
+ const vehicle={coordinate:coord(52,-1),gps:{lock:{rawValue:3}},
+   vehicleLinkManager:{communicationLost:false}};
+ const source={replayMode:false,connected:true,echoSamples:[.3,.8],
+   chartRawBytes:[1,2,3],chartRawByteCount:3,chartSequence:41,
+   chartOffsetMeters:0,chartRangeMeters:4,chartResolution:123,
+   chartAbsoluteOffset:10,chartVersion:0,nativeChannelReady:false,
+   liveGpsReady(){return true}};
+ const c=context('NavoSonarPro.qml',{vehicle,chartSource:source,Date:{now:()=>now},
+   replayMode:false,koggerCompensation:false,paused:false,
+   history:[],historyColumns:240,geoChartRecords:[],maxGeoChartRecords:3000,
+   unlocatedChartCount:0,depthM:2,waterTempC:17,activeLakeId:'lake-one'});
+ c.onChartColumnReceived();
+ assert.equal(c.history.length,1);assert.equal(c.geoChartRecords.length,1);
+ assert.equal(c.history[0].sequence,41);assert.equal(c.geoChartRecords[0].sequence,41);
+ assert.equal(c.history[0].time,1000);assert.equal(c.geoChartRecords[0].timestampMs,1000);
+ assert.equal(c.history[0].latitude,52);assert.equal(c.geoChartRecords[0].latitude,52);
+ vehicle.coordinate=coord(53,-2);source.chartSequence=42;now=1200;
+ c.onChartColumnReceived();
+ assert.equal(c.history.length,2);assert.equal(c.geoChartRecords.length,2);
+ assert.equal(c.history[0].latitude,52);assert.equal(c.history[0].time,1000);
+ assert.equal(c.history[1].latitude,53);assert.equal(c.history[1].time,1200);
+ assert.equal(c.geoChartRecords[1].longitude,-2);
+});
+
+test('PRO cannot assign new GPS to invalid-fix, replay or display-only frames',()=>{
+ let now=1000;
+ const vehicle={coordinate:coord(52,-1),gps:{lock:{rawValue:3}},
+   vehicleLinkManager:{communicationLost:false}};
+ const source={replayMode:false,connected:true,echoSamples:[.3,.8],
+   chartRawBytes:[1],chartRawByteCount:1,chartSequence:3,
+   chartOffsetMeters:0,chartRangeMeters:4,nativeChannelReady:false,
+   liveGpsReady(){return true}};
+ const c=context('NavoSonarPro.qml',{vehicle,chartSource:source,Date:{now:()=>now},
+   replayMode:false,koggerCompensation:false,paused:false,
+   history:[],historyColumns:240,geoChartRecords:[],maxGeoChartRecords:3000,
+   unlocatedChartCount:0,depthM:2,activeLakeId:'lake'});
+ c.onChartColumnReceived();
+ assert.equal(c.history.length,1);assert.equal(c.geoChartRecords.length,1);
+ vehicle.gps.lock.rawValue=1;source.chartSequence=4;now=2000;c.onChartColumnReceived();
+ assert.equal(c.geoChartRecords.length,1);assert.equal(c.unlocatedChartCount,1);
+ assert(Number.isNaN(c.history[1].latitude));
+ vehicle.gps.lock.rawValue=3;source.liveGpsReady=()=>false;
+ source.chartSequence=5;now=3000;c.onChartColumnReceived();
+ assert.equal(c.geoChartRecords.length,1);assert(Number.isNaN(c.history[2].longitude));
+ source.liveGpsReady=()=>true;vehicle.vehicleLinkManager.communicationLost=true;
+ source.chartSequence=6;c.onChartColumnReceived();assert.equal(c.geoChartRecords.length,1);
+ vehicle.vehicleLinkManager.communicationLost=false;
+ source.replayMode=true;c.replayMode=true;source.chartSequence=7;c.onChartColumnReceived();
+ assert.equal(c.geoChartRecords.length,1);assert(Number.isNaN(c.history[4].latitude));
+ const qml=fs.readFileSync(path.join(dir,'NavoSonarPro.qml'),'utf8');
+ assert(qml.includes('function onChartColumnReceived()'));
+ assert(qml.includes('function onEchoSamplesChanged() { root.onChartColumnReceived() }'));
+ assert(qml.includes('onKoggerCompensationChanged: { history = []; repaint() }'));
+ assert(!qml.includes('onKoggerCompensationChanged: { history = []; pushHistory(); repaint() }'));
+ assert(qml.includes('Component.onCompleted: if (!chartSource) Qt.callLater(pushHistory)'));
+ assert(qml.includes('onActiveLakeIdChanged: { endPointPick();sonarPointDialog.close();history=[];geoChartRecords=[];unlocatedChartCount=0 }'));
+});
+
+test('KOGGER B and NAVO PRO C show passive live GPS gate without duplicating decoder',()=>{
+  const source=fs.readFileSync(path.join(dir,'NavoSonarEthernet.qml'),'utf8');
+  const b=fs.readFileSync(path.join(dir,'NavoKoggerSonar.qml'),'utf8');
+  const c=fs.readFileSync(path.join(dir,'NavoSonarPro.qml'),'utf8');
+  assert(source.includes('readonly property bool liveGpsUsable: root.liveGpsReady()'));
+  assert(b.includes('chartSource.liveGpsUsable ? "GPS FIX" : "GPS —"'));
+  assert(c.includes('chartSource.liveGpsUsable ? "GPS FIX" : "GPS —"'));
+  assert(source.includes('decoderObject.chartVersion<=1'));
+  assert(!source.includes('if(root.nativeChannelReady && decoderObject.chartVersion===0)return'));
+  assert(c.includes('NavoKoggerEpochPlotItem'));
+  assert(b.includes('NavoKoggerEpochPlotItem'));
+  assert(!b.includes('captureGeoChart()'));
+  assert(c.includes('function onChartColumnReceived()'));
+});
+
+test('Manual live bathymetry collects only GPS-georeferenced Kogger data, without AUTO',()=>{
+ const changes=[],samples=[];
+ const c=context('NavoSonarMapping.qml',{liveMappingActive:false,liveMappingPaused:false,
+   liveMappingCapacityReached:false,liveGpsReady:true,replayMode:false,maxLiveSamples:3,
+   scanning:false,paused:false,sonarConnected:true,lakeId:'lake1',
+   vehicle:{coordinate:coord(52,-1)},rawSamples:samples,trackCoordinates:[],
+   bottomHardness:NaN,bottomEchoStrength:NaN,QtPositioning:{coordinate:coord},
+   status:s=>changes.push(s)});
+ assert.equal(c.startLiveMapping(),true);assert.equal(c.liveMappingActive,true);
+ c.ingestSample({lat:null,lon:-1,depth:2});
+ c.ingestSample({lat:52,lon:-1,depth:null});
+ assert.equal(c.rawSamples.length,0);
+ c.ingestSample({lat:52,lon:-1,depth:2,sequence:11,time:100});
+ assert.equal(c.rawSamples.length,1);
+ assert.equal(c.rawSamples[0].sequence,11);
+ assert.equal(c.pauseLiveMapping(),true);
+ c.ingestSample({lat:52,lon:-1.001,depth:3});
+ assert.equal(c.rawSamples.length,1);
+ assert.equal(c.resumeLiveMapping(),true);
+ c.ingestSample({lat:52,lon:-1.001,depth:3});
+ c.ingestSample({lat:52,lon:-1.002,depth:4});
+ assert.equal(c.rawSamples.length,3);
+ c.ingestSample({lat:52,lon:-1.003,depth:5});
+ assert.equal(c.rawSamples.length,3);
+ assert.equal(c.liveMappingPaused,true);
+ assert.equal(c.liveMappingCapacityReached,true);
+ assert.equal(c.resumeLiveMapping(),false);
+ assert.equal(c.stopLiveMapping(),true);
+ assert.equal(c.rawSamples.length,3);
+ assert.equal(c.scanning,false);
+ assert(changes.some(x=>/fără autopilot/.test(x)));
+});
+test('Manual live bathymetry refuses absent lake, GPS loss, replay and Area Scan',()=>{
+ const c=context('NavoSonarMapping.qml',{vehicle:{coordinate:coord(52,-1)},
+   lakeId:'',sonarConnected:true,liveGpsReady:true,replayMode:false,
+   scanning:false,liveMappingActive:false,liveMappingPaused:false,
+   rawSamples:[],maxLiveSamples:25000,status:noop});
+ assert.equal(c.startLiveMapping(),false);
+ c.lakeId='lake1';c.liveGpsReady=false;assert.equal(c.startLiveMapping(),false);
+ c.liveGpsReady=true;c.replayMode=true;assert.equal(c.startLiveMapping(),false);
+ c.replayMode=false;c.scanning=true;assert.equal(c.startLiveMapping(),false);
+ c.scanning=false;assert.equal(c.startLiveMapping(),true);
+ // The Area Scan controller must not clear raw samples beneath manual mapping.
+ c.rawSamples=[{lat:52,lon:-1,depth:2}];
+ c.startScan();
+ assert.equal(c.scanning,false);
+ assert.equal(c.rawSamples.length,1);
+});
+test('Live bathymetry preview is bounded, updates the selected lake and checkpoints final map',()=>{
+ const all=Array.from({length:6401},(_,i)=>({lat:52+i/1e7,lon:-1,depth:2+i/10000}));
+ const saves=[],built=[];
+ const scan={lakeId:'lake1',state:'IDLE',bathymetryCells:[],
+   checkpoint(reason){saves.push(reason);return true}};
+ const mapping={lakeId:'lake1',rawSamples:all,scanning:false,
+   liveMappingActive:false,liveMappingPaused:false,
+   startLiveMapping(){this.liveMappingActive=true;return true},
+   stopLiveMapping(){this.liveMappingActive=false;return true}};
+ const c=context('NavoDashboard.qml',{sonar:{replayMode:false,liveGpsUsable:true},
+   sonarMapping:mapping,scanCoordinator:scan,bathymetryModel:{
+   rebuild(preview){built.push(preview.length);return preview.map(s=>({lat:s.lat,lon:s.lon,depth:s.depth}));}},
+   liveBathymetryPreviewSamples:[],liveBathymetryPreviewCount:0,
+   liveBathymetryPreviewLakeId:'',sonarConnected:true,
+   routePlan:{active:false},baitingController:{enabled:false},
+   awaitingMissionStart:false,lastNavigationStatus:''});
+ assert.equal(c.startLiveBathymetry(),true);
+ assert.equal(c.liveBathymetryPreviewSamples.length,6000);
+ assert.equal(scan.bathymetryCells.length,6000);
+ assert.equal(c.liveBathymetryPreviewCount,6401);
+ assert.equal(c.refreshLiveBathymetry(),false);
+ mapping.rawSamples=[...all,{lat:53,lon:-1,depth:9}];
+ assert.equal(c.refreshLiveBathymetry(),true);
+ assert.equal(c.liveBathymetryPreviewSamples.at(-1).depth,9);
+ assert.equal(c.finishLiveBathymetry(),true);
+ assert.equal(mapping.liveMappingActive,false);
+ assert.deepEqual(saves,['live-bathymetry-start','live-bathymetry-stop']);
+ assert.equal(built.length,2);
+ scan.lakeId='lake2';
+ assert.equal(c.refreshLiveBathymetry(),false);
+ c.sonar.replayMode=true;scan.lakeId='lake1';
+ assert.equal(c.startLiveBathymetry(),false);
+});
+test('Restored GPS-only bathymetry can resume manually without reviving Area Scan',()=>{
+ const saved=[];
+ const mapping={scanning:true,paused:true,liveMappingActive:false,lakeId:'lake1',
+   rawSamples:[{lat:52,lon:-1,depth:3},{lat:52.00001,lon:-1,depth:4},{lat:52.00002,lon:-1,depth:5}],
+   startLiveMapping(){if(this.scanning)return false;this.liveMappingActive=true;return true},
+   stopLiveMapping(){this.liveMappingActive=false;return true}};
+ const coordinator={state:'PAUSED',lakeId:'lake1',bathymetryCells:[],
+   checkpoint(reason){saved.push(reason);return true}};
+ const c=context('NavoDashboard.qml',{sonar:{replayMode:false,liveGpsUsable:true},
+   scanCoordinator:coordinator,sonarMapping:mapping,
+   areaScanController:{generatedPoints:[]},sonarConnected:true,
+   routePlan:{active:false},baitingController:{enabled:false},awaitingMissionStart:false,
+   bathymetryModel:{rebuild(arr){return arr.map(x=>({depth:x.depth}))}},
+   liveBathymetryPreviewLakeId:'',liveBathymetryPreviewCount:0,
+   liveBathymetryPreviewSamples:[],lastNavigationStatus:''});
+ assert.equal(c.startLiveBathymetry(),true);
+ assert.equal(mapping.scanning,false);assert.equal(mapping.paused,false);
+ assert.equal(mapping.liveMappingActive,true);
+ assert.equal(coordinator.state,'PAUSED');
+ assert.deepEqual(saved,['live-bathymetry-start']);
+ mapping.liveMappingActive=false;mapping.scanning=true;mapping.paused=true;
+ c.areaScanController.generatedPoints=[{lat:52,lon:-1}];
+ assert.equal(c.startLiveBathymetry(),false);
+ assert.equal(mapping.scanning,true);
+});
+test('Live bathymetry UI displays GPS-gated controls and never sends RC/mission commands',()=>{
+ const dash=fs.readFileSync(path.join(dir,'NavoDashboard.qml'),'utf8');
+ const sonar=fs.readFileSync(path.join(dir,'NavoSonarMapping.qml'),'utf8');
+ for(const needle of ['id: bathymetryPage','objectName: "navoLiveBathymetryControls"',
+   'objectName:"liveBathymetryToggle"','objectName:"liveBathymetrySave"',
+   'onClicked:root.finishLiveBathymetry()',
+   'running:!sonar.replayMode && scanCoordinator.lakeId.length>0',
+   'liveGpsReady: sonar.liveGpsUsable'])assert(dash.includes(needle),needle);
+ assert(sonar.includes('function startLiveMapping()'));
+ assert(sonar.includes('function stopLiveMapping()'));
+ const a=dash.slice(dash.indexOf('function startLiveBathymetry()'),dash.indexOf('Timer {\n        interval:2500; repeat:true'));
+ for(const forbidden of ['sendCommand(','guidedMode','flightMode=','activateResume(','startRoute('])
+   assert(!a.includes(forbidden),forbidden);
+});
 test('PRO impulse filter removes an isolated spike and preserves sustained returns',()=>{
-  const c=context('NavoSonarPro.qml',{noiseFilterEnabled:false,noiseFloor:.1,gain:1});
+  const c=context('NavoSonarPro.qml',{noiseFilterEnabled:false,noiseFloor:.1,gain:1,levelLow:0,levelHigh:100});
   assert.equal(c.sampleStrength([.1,.9,.1],1),.8);
   c.noiseFilterEnabled=true;assert.equal(c.sampleStrength([.1,.9,.1],1),0);
   assert.equal(c.sampleStrength([.8,.9,.8],1),.7000000000000001);
   assert.equal(c.sampleStrength([.8,NaN,.8],1),0);
   c.gain=3;assert.equal(c.sampleStrength([.8,.9,.8],1),1);
+  c.gain=1;c.noiseFloor=0;c.noiseFilterEnabled=false;c.levelLow=25;c.levelHigh=75;
+  assert.equal(c.sampleStrength([.25,.5,.75],1),.5);
 });
 test('V3 hopper control does not depend on legacy Nano timeout',()=>{
   const q=fs.readFileSync(path.join(dir,'NavoDashboard.qml'),'utf8');
@@ -357,16 +593,23 @@ test('Sonar PRO preserves recorded ecogram at EOF and starts a clean new replay'
 });
 test('Sonar PRO displays the Dashboard native bottom-depth fallback',()=>{
  const dashboard=fs.readFileSync(path.join(dir,'NavoDashboard.qml'),'utf8');
- const pro=dashboard.slice(dashboard.indexOf('id: sonarProPage'),dashboard.indexOf('id: sonarProPage')+1800);
- assert.match(pro,/depthM:\s*root\.depthM/);
+ const kgr=dashboard.slice(dashboard.indexOf('id: koggerSonarPage'),dashboard.indexOf('id: koggerSonarPage')+1900);
+ assert.match(kgr,/depthM:\s*root\.depthM/);
  assert.match(dashboard,/processedBottomDepthM/);
 });
 test('Sonar PRO labels the finished recording as replay rather than live input',()=>{
- const c=context('NavoSonarPro.qml',{chartSource:{replayMode:true},replayActive:false,connected:true,paused:false});
+ const c=context('NavoSonarPro.qml',{chartSource:{replayMode:true,dataAlive:false,connected:false},replayActive:false,connected:true,paused:false});
  assert.equal(c.sourceStatusText(),'REPLAY • FINAL');
  c.replayActive=true;assert.equal(c.sourceStatusText(),'REPLAY');
- c.chartSource.replayMode=false;assert.equal(c.sourceStatusText(),'LIVE');
- c.connected=false;assert.equal(c.sourceStatusText(),'OFFLINE');
+ c.chartSource.replayMode=false;c.chartSource.dataAlive=true;
+ c.chartSource.liveGpsUsable=true;
+ assert.equal(c.sourceStatusText(),'LIVE CHART • GPS FIX');
+ c.chartSource.liveGpsUsable=false;
+ assert.equal(c.sourceStatusText(),'LIVE CHART • GPS —');
+ c.chartSource.dataAlive=false;c.chartSource.connected=true;
+ assert.equal(c.sourceStatusText(),'CONECTAT • aștept CHART');
+ c.chartSource.connected=false;c.connected=false;
+ assert.equal(c.sourceStatusText(),'OFFLINE');
 });
 test('Installed acceptance compares restart with the saved snapshot including late native samples',()=>{
  const late=Array(14486).fill({depth:3}),saved={};let stopped=false;
@@ -430,7 +673,7 @@ test('Route energy includes approach, every corridor and return HOME',()=>{
 test('GPS anchor refuses unsupported commands and never overrides pilot mode changes',()=>{
  const commands=[];const vehicle={coordinate:coord(52,0),vehicleLinkManager:{communicationLost:false},gps:{lock:{rawValue:3}},flightMode:'Guided',
    guidedModeGotoLocation(c){commands.push(c)},pauseVehicle(){throw Error('Anchor should retain GUIDED rather than switch to HOLD')}};
- const c=context('NavoDigitalAnchor.qml',{vehicle,QtPositioning:{coordinate:coord},active:false,correctionActive:false,driftRadiusM:1.5,status:noop});
+ const c=context('NavoDigitalAnchor.qml',{vehicle,QtPositioning:{coordinate:coord},active:false,correctionActive:false,driftRadiusM:1.5,maxAutoCorrectionDriftM:15,resetRadiusRatio:0.6,minCorrectionIntervalMs:5000,lastCorrectionAtMs:0,status:noop});
  assert(c.engage());assert.equal(commands.length,1);c.maintain();assert(c.guidedConfirmed);
  vehicle.coordinate=coord(52,.0001);c.maintain();assert.equal(commands.length,2);c.maintain();assert.equal(commands.length,2);
  vehicle.coordinate=coord(52,0);c.maintain();assert.equal(c.correctionActive,false);
@@ -439,7 +682,7 @@ test('GPS anchor refuses unsupported commands and never overrides pilot mode cha
 });
 test('GPS anchor cancels on invalid coordinates and link loss',()=>{
  const vehicle={coordinate:coord(52,0),vehicleLinkManager:{communicationLost:false},gps:{lock:{rawValue:3}},flightMode:'Guided',guidedModeGotoLocation:noop,pauseVehicle:noop};
- const c=context('NavoDigitalAnchor.qml',{vehicle,QtPositioning:{coordinate:coord},active:false,correctionActive:false,driftRadiusM:1.5,status:noop});
+ const c=context('NavoDigitalAnchor.qml',{vehicle,QtPositioning:{coordinate:coord},active:false,correctionActive:false,driftRadiusM:1.5,maxAutoCorrectionDriftM:15,resetRadiusRatio:0.6,minCorrectionIntervalMs:5000,lastCorrectionAtMs:0,status:noop});
  assert(c.engage());vehicle.coordinate={isValid:false};c.maintain();assert.equal(c.active,false);
  vehicle.coordinate=coord(52,0);assert(c.engage());vehicle.vehicleLinkManager.communicationLost=true;c.maintain();assert.equal(c.active,false);
  vehicle.vehicleLinkManager.communicationLost=false;
@@ -665,7 +908,36 @@ test('NAVO compact journal and offline layouts wrap narrow-screen actions',()=>{
   assert.match(dashboard,/myLakesPopup\.beginDelete\(modelData\)/);
 });
 
-test('GNSS moving-baseline yaw has explicit GPS1/GPS2 priority and H743 fallback',()=>{
+test('GNSS EKF/IST8310 diagnostics explicitly read QGC parameters without writes',()=>{
+ const src=fs.readFileSync(path.resolve(dir,'../src/NavoGnssHeading.cc'),'utf8');
+ const header=fs.readFileSync(path.resolve(dir,'../src/NavoGnssHeading.h'),'utf8');
+ const dash=fs.readFileSync(path.join(dir,'NavoDashboard.qml'),'utf8');
+ for(const name of ['EK3_SRC1_YAW','EK3_SRC2_YAW','COMPASS_DEV_ID',
+   'COMPASS_DEV_ID2','COMPASS_DEV_ID3','COMPASS_USE',
+   'COMPASS_PRIO1_ID','COMPASS_PRIO2_ID','COMPASS_PRIO3_ID'])
+   assert(src.includes('QStringLiteral("'+name+'")'),name);
+ assert(src.includes('manager->refreshParameter(MAV_COMP_ID_AUTOPILOT1,name)'));
+ assert(src.includes('manager->parameterExists(MAV_COMP_ID_AUTOPILOT1,name)'));
+ assert(src.includes('fact->rawValue()'));
+ assert(src.includes('deviceType==0x0a'));
+ assert(src.includes('busType==1'));
+ assert(src.includes('_parameterResponses.insert(name)'));
+ assert(header.includes('Q_INVOKABLE void requestDiagnosticParameters()'));
+ assert(dash.includes('objectName: "gnssCompassEkfRefresh"'));
+ assert(dash.includes('gnssHeading.ekfYawStatus'));
+ assert(dash.includes('gnssHeading.compassIdentity'));
+ assert(dash.includes('gnssHeading.compassUseStatus'));
+ assert(dash.includes('gnssHeading.compassPriorityStatus'));
+ assert(src.includes('EK3_SRC1_YAW=0: sursa yaw'));
+ assert(src.includes('DUPLICAT cu prioritatea'));
+ assert(src.includes('COMPASS_USE%1'));
+ assert(header.includes('Q_PROPERTY(QString compassUseStatus'));
+ assert(dash.includes('gnssHeading.parameterReadStatus'));
+ assert(!src.includes('mavlink_msg_param_set_'));
+ assert(!src.includes('sendMavCommand('));
+ assert(!src.includes('setRawValue('));
+});
+test('NAVO 3-tier heading: GNSS primary, verified EKF3 compass secondary, bounded H743 tertiary',()=>{
   const dirSrc=path.resolve(dir,'../src');
   const header=fs.readFileSync(path.join(dirSrc,'NavoGnssHeading.h'),'utf8');
   const cpp=fs.readFileSync(path.join(dirSrc,'NavoGnssHeading.cc'),'utf8');
@@ -690,7 +962,16 @@ test('GNSS moving-baseline yaw has explicit GPS1/GPS2 priority and H743 fallback
   assert.match(header,/kYawTimeoutMs = 3000/);
   assert.match(cpp,/if \(_available\(_gps1\)\) return &_gps1/);
   assert.match(cpp,/if \(_available\(_gps2\)\) return &_gps2/);
-  assert.match(cpp,/return _autopilotHeadingDeg;\s*\/\/ Only display fallback/);
+  assert.match(cpp,/if \(compassFallbackActive\(\)\) return _autopilotHeadingDeg;/);
+  assert.match(cpp,/if \(h743FallbackActive\(\)\) return _autopilotHeadingDeg;/);
+  assert.match(cpp,/if \(const auto\* r = _activeGps\(\)\) return r->yawDeg;/);
+  assert.match(cpp,/kInertialHoldoverMs/);
+  assert.match(cpp,/MAVLINK_MSG_ID_SYS_STATUS/);
+  assert.match(cpp,/MAVLINK_MSG_ID_STATUSTEXT/);
+  assert.match(cpp,/MAVLINK_MSG_ID_PARAM_VALUE/);
+  assert.match(cpp,/yaw fallback active/);
+  assert.match(cpp,/yaw external/);
+  assert.match(cpp,/MAV_SYS_STATUS_SENSOR_3D_MAG/);
   assert.match(cpp,/if \(!alive\) \{/);
   assert.match(cpp,/if \(next == _vehicle\) return/);
   assert.match(dash,/id: gnssHeading/);
@@ -701,7 +982,9 @@ test('GNSS moving-baseline yaw has explicit GPS1/GPS2 priority and H743 fallback
   assert.match(map,/root\.boatHeadingDeg - liveMap\.bearing/);
   assert.match(compass,/headingSource/);
   assert.match(dash,/Heading GNSS dual-antenă/);
-  assert.match(dash,/Heading H743 \(rezervă\)/);
+  assert.match(dash,/Busolă externă \/ IST8310/);
+  assert.match(dash,/H743 \/ EKF \(estimare\)/);
+  assert.match(dash,/gnssHeading\.compassStatus/);
   assert.doesNotMatch(cpp,/setFlightMode|sendCommand|armVehicle|disarmVehicle/);
 });
 function cancellable(options={}) {
@@ -880,6 +1163,163 @@ test('QML-creatable backend classes permit the Qt QQmlElement wrapper to derive'
 test('Sonar freshness watchdog only runs on a live transport, not while offline or replaying',()=>{
   const sonar=fs.readFileSync(path.join(dir,'NavoSonarEthernet.qml'),'utf8');
   assert.match(sonar,/property Timer freshness:\s*Timer\s*\{[^}]*running:\s*transportObject\.connected\s*&&\s*!root\.replayMode/);
+});
+test('Map side controls reveal independently from edge touch/hover and hide after one second',()=>{
+ const map=fs.readFileSync(path.join(dir,'NavoMap.qml'),'utf8');
+ for(const side of ['Left','Right']) {
+  assert(map.includes('property bool map'+side+'ControlsVisible: false'));
+  assert(map.includes('id: map'+side+'Edge'));
+  assert(map.includes('id: map'+side+'HideTimer'));
+  assert(map.includes('visible: root.map'+side+'ControlsVisible'));
+  assert(map.includes('onEntered: root.revealMap'+side+'Controls()'));
+  assert(map.includes('onPressed: root.revealMap'+side+'Controls()'));
+ }
+ assert.equal((map.match(/interval: 1000/g)||[]).length >= 2,true);
+ assert(map.includes('id: mapLeftButtonsHover'));
+ assert(map.includes('id: mapRightButtonsHover'));
+ assert(map.includes('layersPopup.visible'));
+ assert(map.includes('parent.checked ? 2 : 1'));
+});
+test('Compass boat follows actual NAVO hopper state, unverified RC light intents and virtual RGB alarms',()=>{
+ const boat=fs.readFileSync(path.join(dir,'NavoBoatVisual.qml'),'utf8');
+ const compass=fs.readFileSync(path.join(dir,'NavoHeadingCompass.qml'),'utf8');
+ const dash=fs.readFileSync(path.join(dir,'NavoDashboard.qml'),'utf8');
+ const h743=fs.readFileSync(path.join(dir,'../src/NavoH743Telemetry.h'),'utf8');
+ const h743Cpp=fs.readFileSync(path.join(dir,'../src/NavoH743Telemetry.cc'),'utf8');
+ const lua=fs.readFileSync(path.join(dir,'../../ardupilot/scripts/navo_v3_service.lua'),'utf8');
+ const cfg=fs.readFileSync(path.join(dir,'../../ardupilot/modules/navo_v3_config.lua'),'utf8');
+ assert(boat.includes('id: visualRgbIndicator') && boat.includes('virtualRgbState'));
+ assert(boat.includes('root.leftHopperOpen ? "#28b5ff"'));
+ assert(boat.includes('root.rightHopperOpen ? "#28b5ff"'));
+ assert(boat.includes('root.positionLightsRequested ? "#e9aa46"'));
+ assert(compass.includes('leftHopperOpen: root.leftHopperOpen'));
+ assert(compass.includes('rightHopperOpen: root.rightHopperOpen'));
+ assert(compass.includes('virtualRgbState: root.virtualRgbState'));
+ assert(dash.includes('readonly property bool visualLeftHopperOpen:'));
+ assert(dash.includes('readonly property bool visualRightHopperOpen:'));
+ assert(dash.includes('function lightRcDemand(channel)'));
+ assert(dash.includes('root.lightRcDemand(7)') && dash.includes('root.lightRcDemand(16)'));
+ assert(dash.includes('virtualRgbState: root.boatVirtualRgbState'));
+ assert(dash.includes('virtualRgbState:root.boatVirtualRgbState'));
+ assert(h743.includes('((capabilities() & 1) && _fresh(_headMs) && _fresh(_posMs))'));
+ assert(h743.includes('relayLightsValid() ||'));
+ assert(h743.includes('relayLightsValid() ? _relayHead : _head'));
+ assert(h743.includes('relayLightsValid() ? _relayPos : _pos'));
+ assert(h743Cpp.includes('NV3RHEAD') && h743Cpp.includes('NV3RPOS'));
+ assert(h743.includes('Q_PROPERTY(int leftHopperOutput'));
+ assert(h743.includes('Q_PROPERTY(int rightHopperOutput'));
+ assert(h743Cpp.includes('MAVLINK_MSG_ID_SERVO_OUTPUT_RAW'));
+ assert(h743Cpp.includes('m.len>21') && h743Cpp.includes('if(raw.port!=0)return'));
+ assert(h743Cpp.includes('_servoTimes[size_t(i)]'));
+ assert(dash.includes('h743Telemetry.hopperLeftUs>0') && dash.includes('h743Telemetry.hopperRightUs>0'));
+ assert(dash.includes('leftHopperOutput: hopperSettings.leftOutput'));
+ assert(dash.includes('rightHopperOutput: hopperSettings.rightOutput'));
+ assert(dash.includes('function outputIndicatesOpen(pwm, closedUs, openUs)'));
+ assert(cfg.includes('enabled=false') && cfg.includes('rgb=nil'));
+ const rgb=lua.indexOf('local r,g,b=40,0,40');
+ assert(rgb>0 && lua.indexOf('water_in and fault==0 and water==1',rgb)>rgb);
+ assert(lua.indexOf('elseif state.hopper~=0 then',rgb)>rgb);
+ assert(boat.includes('LED') || compass.includes('RGB fizic neconfirmat'));
+});
+test('Standalone native G20 readback is passive, optional, and never fabricates OFF',()=>{
+ const script=fs.readFileSync(path.join(dir,'../../ardupilot/scripts/navo_relay_status.lua'),'utf8');
+ const v3=fs.readFileSync(path.join(dir,'../../ardupilot/scripts/navo_v3_service.lua'),'utf8');
+ assert(script.includes('relay:enabled(instance)'));
+ assert(script.includes('relay:get(instance)'));
+ assert(script.includes('NV3RHEAD') && script.includes('NV3RPOS'));
+ assert(!script.includes('relay:on(') && !script.includes('relay:off(') && !script.includes('relay:toggle('));
+ assert(v3.includes('if cfg.lights then'));
+});
+
+
+test('Anchor engagement never overrides MANUAL, ACRO, AUTO or RTL and does not silently move its target',()=>{
+ let sent=0;
+ const vehicle={coordinate:coord(52,0),vehicleLinkManager:{communicationLost:false},
+   gps:{lock:{rawValue:3}},flightMode:'Manual',guidedModeGotoLocation(){sent++},pauseVehicle:noop};
+ const c=context('NavoDigitalAnchor.qml',{vehicle,QtPositioning:{coordinate:coord},active:false,
+   driftRadiusM:1.5,maxAutoCorrectionDriftM:15,status:noop});
+ for(const mode of ['Manual','ACRO','Auto','RTL','unconfirmed','']){
+   vehicle.flightMode=mode;
+   assert.equal(c.engage(),false,mode);assert.equal(sent,0);
+ }
+ vehicle.flightMode='Hold';assert.equal(c.engage(),true);assert.equal(sent,1);
+ assert.equal(c.engage(),false);assert.equal(sent,1);
+ vehicle.flightMode='Manual';c.maintain();assert.equal(c.active,false);assert.equal(sent,1);
+});
+test('Anchor drift correction has hysteresis and a minimum interval',()=>{
+ let now=1000000, sent=0;
+ const vehicle={coordinate:coord(52,0),vehicleLinkManager:{communicationLost:false},
+   gps:{lock:{rawValue:3}},flightMode:'Guided',guidedModeGotoLocation(){sent++},pauseVehicle:noop};
+ const c=context('NavoDigitalAnchor.qml',{Date:{now:()=>now},vehicle,QtPositioning:{coordinate:coord},
+   active:false,correctionActive:false,driftRadiusM:1.5,resetRadiusRatio:0.6,
+   minCorrectionIntervalMs:5000,maxAutoCorrectionDriftM:15,status:noop});
+ assert(c.engage());assert.equal(sent,1);c.maintain();
+ vehicle.coordinate=coord(52,.00004);c.maintain();assert.equal(sent,2);
+ vehicle.coordinate=coord(52,.000003);c.maintain();assert.equal(c.correctionActive,false);
+ vehicle.coordinate=coord(52,.00004);c.maintain();assert.equal(sent,2);
+ now+=5000;c.maintain();assert.equal(sent,3);
+});
+test('Anchor suspends without chasing large GPS jumps or invalid computed drift',()=>{
+ let sent=0;
+ const vehicle={coordinate:coord(52,0),vehicleLinkManager:{communicationLost:false},
+   gps:{lock:{rawValue:3}},flightMode:'Guided',guidedModeGotoLocation(){sent++},pauseVehicle:noop};
+ const c=context('NavoDigitalAnchor.qml',{vehicle,QtPositioning:{coordinate:coord},active:false,
+   driftRadiusM:1.5,maxAutoCorrectionDriftM:15,status:noop});
+ assert(c.engage());c.maintain();
+ vehicle.coordinate=coord(52,.001);c.maintain();assert.equal(c.active,false);assert.equal(sent,1);
+ vehicle.coordinate=coord(52,0);assert(c.engage());c.maintain();
+ vehicle.coordinate={...coord(52,.00001),distanceTo(){return NaN}};
+ c.maintain();assert.equal(c.active,false);assert.equal(sent,2);
+});
+
+test('Onboard failsafe readback reports disabled 4S LOW, warn-only CRIT, separate RC/GCS',()=>{
+ const values={
+   BATT_MONITOR:4,BATT_LOW_VOLT:0,BATT_LOW_MAH:0,BATT_FS_LOW_ACT:0,
+   BATT_CRT_VOLT:12,BATT_CRT_MAH:0,BATT_FS_CRT_ACT:0,
+   FS_ACTION:1,FS_THR_ENABLE:1,FS_GCS_ENABLE:0
+ };
+ const vehicle={parameterManager:{parametersReady:true}};
+ const reader={vehicle,parameterExists(_,key){return Object.hasOwn(values,key)},
+   getParameterFact(_,key){return {rawValue:values[key]}}};
+ const c=context('NavoFailsafePanel.qml',{liveVehicle:vehicle,parameterReader:reader,linkAlive:true,
+   lowBatteryStatus:'NECITIT',criticalBatteryStatus:'NECITIT',
+   rcStatus:'NECITIT',gcsStatus:'NECITIT',onboardStatus:''});
+ c.refreshAudit();
+ assert(c.lowBatteryStatus.includes('DEZACTIVAT'));
+ assert(c.criticalBatteryStatus.includes('DOAR AVERTIZARE'));
+ assert(c.criticalBatteryStatus.includes('12.00 V'));
+ assert(c.rcStatus.includes('RTL'));
+ assert.equal(c.gcsStatus,'DEZACTIVAT');
+ assert(c.onboardStatus.includes('INCOMPLETE'));
+});
+test('Onboard failsafe guards missing/stale facts and avoids false safety confirmation',()=>{
+ const vehicle={parameterManager:{parametersReady:true}},otherVehicle={parameterManager:{parametersReady:true}};
+ const reader={vehicle,parameterExists(){return true},getParameterFact(){return {rawValue:NaN}}};
+ const c=context('NavoFailsafePanel.qml',{liveVehicle:vehicle,parameterReader:reader,linkAlive:true,
+   lowBatteryStatus:'',criticalBatteryStatus:'',rcStatus:'',gcsStatus:'',onboardStatus:''});
+ c.refreshAudit();assert.equal(c.lowBatteryStatus,'NECITIT');assert(c.onboardStatus.includes('INCOMPLEȚI'));
+ c.linkAlive=false;c.refreshAudit();assert.equal(c.onboardStatus,'H743 offline / sursă parametri neconfirmată');
+ c.linkAlive=true;c.liveVehicle=otherVehicle;c.refreshAudit();assert.equal(c.gcsStatus,'NECITIT');
+ // QGC may still expose an offline/switch-away parameter object: always fail closed.
+});
+test('Rover failsafe parameter audit distinguishes configured action from tested protection',()=>{
+ const c=context('NavoFailsafePanel.qml');
+ assert(c.batteryStage(14.0,0,1,4).includes('CONFIGURAT (netestat)'));
+ assert(c.batteryStage(0,0,1,4).startsWith('DEZACTIVAT'));
+ assert(c.batteryStage(12,0,0,4).startsWith('DOAR AVERTIZARE'));
+ assert(c.batteryStage(13.5,0,1,0).startsWith('FĂRĂ MONITOR'));
+ assert(c.batteryStage(NaN,0,1,4)==='NECITIT');
+ assert(c.batteryStage(12,0,-1,4).startsWith('PARAMETRI INVALIZI'));
+ assert(c.radioStage(2,1,'GCS').includes('AUTO exceptat'));
+ assert(c.radioStage(1,0,'RC').startsWith('FĂRĂ ACȚIUNE'));
+ assert.equal(c.radioStage(NaN,1,'GCS'),'NECITIT');
+ assert.equal(c.actionName(1),'RTL');assert.equal(c.actionName(2),'HOLD');
+ const source=fs.readFileSync(path.join(dir,'NavoFailsafePanel.qml'),'utf8');
+ assert(source.includes('FactPanelController'));
+ assert(source.includes('parameterReader.getParameterFact(-1, name, false)'));
+ assert(!/setParameter\s*\(|refreshParameter\s*\(|rawValue\s*=(?!=)|sendCommand\s*\(/.test(source));
+ const dash=fs.readFileSync(path.join(dir,'NavoDashboard.qml'),'utf8');
+ assert(!dash.includes('Link G20: HOLD după timpul configurat'));
 });
 console.log(`${passed} regression scenarios passed`);
 

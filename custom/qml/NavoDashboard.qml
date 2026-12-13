@@ -33,6 +33,30 @@ Item {
     readonly property bool verifiedLanOnline: lanService.online || root.cameraConnected
         || (sonar.connected && (!sonar.udp || sonar.dataAlive))
     property int settingsStartTab: 0
+    // Safety: the virtual lab must never take over a running boat operation.
+    readonly property bool offlineLabAllowed: !root.actionActive && !root.missionBusy &&
+        !root.awaitingMissionStart && !sonar.recording &&
+        !(root.vehicle && root.vehicle.armed)
+    function openOfflineLab() {
+        if (!offlineLabAllowed) {
+            root.lastNavigationStatus="Offline Lab indisponibil: oprește operațiunile active și dezarmează H743."
+            return false
+        }
+        root.activePage=14
+        root.lastNavigationStatus="LAB SIMULAT • datele nu sunt salvate în Bălțile mele."
+        return true
+    }
+    function openLabRecording(url) {
+        if (!offlineLabAllowed || !url || !String(url).length) return false
+        // Reuse the proven read-only production replay path. It disconnects
+        // the sonar transport and prevents live controls while replayMode=true.
+        var opened=sonar.startReplay(url)
+        if (opened) {
+            root.activePage=10
+            root.lastNavigationStatus="OFFLINE • Replay Kogger, fără comenzi H743."
+        } else root.lastNavigationStatus="Nu am putut deschide înregistrarea .klf."
+        return opened
+    }
     property bool networkStartupLoaded: false
     property bool sonarStartupEnabled: true
     NavoConnectivity {
@@ -53,7 +77,7 @@ Item {
         if((!automatic || root.sonarStartupEnabled) && !sonar.replayMode && !sonar.connected && sonar.port>0 && sonar.port<=65535 && (sonar.udp || sonar.host.length))sonar.connectSonar()
         if(!cameraEthernet.connected && cameraEthernet.port>0 && cameraEthernet.port<=65535 && (cameraEthernet.udp || cameraEthernet.host.length))cameraEthernet.connectCamera()
     }
-    readonly property string activePageName: ["HARTA","SONAR","MISIUNI","PUNCTE PESCUIT","BALȚILE MELE","CAMERA","SETARI","3D","NĂDIRE","SIGURANȚĂ","SONAR PRO","JURNAL","HĂRȚI OFFLINE"][activePage] || "HARTA"
+    readonly property string activePageName: ["HARTA","SONAR PiP","MISIUNI","PUNCTE PESCUIT","BALȚILE MELE","CAMERA","SETARI","3D","NĂDIRE","SIGURANȚĂ","SONAR PRO B V2","JURNAL","HĂRȚI OFFLINE","SONAR PRO KGR","OFFLINE LAB"][activePage] || "HARTA"
     implicitWidth: 1280
     implicitHeight: 720
 
@@ -186,8 +210,120 @@ Item {
     property string replaySaveStatus: ""
     NavoBathymetryModel { id: replayBathymetryModel }
     NavoSonarMapping { id: replayMapping; visible:false; externalSampleIngestion:true; sonarConnected:true; scanning:true }
+    // Full recorded GPS route from the KLF index, not the current H743 position.
+    function indexedGeoCoordinates() {
+        if (!sonar.replayMode || !sonar.replayIndexReady) return []
+        var records = sonar.indexedReplayGeoTrack
+        var route = []
+        for (var i=0; records && i<records.length; ++i) {
+            var lat=Number(records[i].latitude), lon=Number(records[i].longitude)
+            if (isFinite(lat) && isFinite(lon) && Math.abs(lat)<=90 && Math.abs(lon)<=180)
+                route.push(QtPositioning.coordinate(lat, lon))
+        }
+        return route
+    }
+    readonly property var indexedReplayRoute: indexedGeoCoordinates()
+    readonly property var replaySelectionCoordinate: {
+        var p=sonar.replayViewGeo
+        return sonar.replayMode && p && isFinite(Number(p.latitude)) && isFinite(Number(p.longitude))
+            ? QtPositioning.coordinate(Number(p.latitude), Number(p.longitude))
+            : QtPositioning.coordinate()
+    }
+    readonly property int replaySelectionColumn: sonar.replayMode && sonar.replayViewGeo && sonar.replayViewGeo.column
+        ? Number(sonar.replayViewGeo.column) : 0
     readonly property var displayNativeSurfaceMesh: sonar.replayMode ? sonar.nativeSurfaceMesh : scanCoordinator.nativeSurfaceMesh
     readonly property var displayBathymetryCells: sonar.replayMode ? replayBathymetryModel.cells : scanCoordinator.bathymetryCells
+    // The already-existing native Kogger surface updates independently; this
+    // bounded 2D/3D preview also works with depth soundings before tiles exist.
+    property var liveBathymetryPreviewSamples: []
+    property int liveBathymetryPreviewCount: 0
+    property string liveBathymetryPreviewLakeId: ""
+    function liveBathymetrySampleWindow(input, limit) {
+        if(!input || !input.length) return []
+        var max=Math.max(3,limit||6000)
+        if(input.length<=max) return input
+        var out=[],stride=(input.length-1)/(max-1)
+        for(var i=0;i<max;i++)out.push(input[Math.round(i*stride)])
+        return out
+    }
+    function refreshLiveBathymetry() {
+        if(sonar.replayMode || !scanCoordinator.lakeId.length ||
+           scanCoordinator.lakeId!==sonarMapping.lakeId) return false
+        var source=sonarMapping.rawSamples
+        if(!source || source.length<3 ||
+           (liveBathymetryPreviewLakeId===scanCoordinator.lakeId &&
+            liveBathymetryPreviewCount===source.length)) return false
+        var preview=liveBathymetrySampleWindow(source,6000)
+        var cells=bathymetryModel.rebuild(preview)
+        if(!cells || !cells.length) return false
+        scanCoordinator.bathymetryCells=cells
+        liveBathymetryPreviewSamples=preview
+        liveBathymetryPreviewCount=source.length
+        liveBathymetryPreviewLakeId=scanCoordinator.lakeId
+        return true
+    }
+    function startLiveBathymetry() {
+        if(sonar.replayMode || !scanCoordinator.lakeId.length) {
+            lastNavigationStatus="Alege o baltă activă; replay nu permite mapare live";return false
+        }
+        var recoveredManual=scanCoordinator.state==="PAUSED" &&
+            areaScanController.generatedPoints.length===0 &&
+            sonarMapping.scanning && sonarMapping.paused
+        if((scanCoordinator.state!=="IDLE" && scanCoordinator.state!=="COMPLETE" &&
+            !recoveredManual) || routePlan.active || baitingController.enabled ||
+            awaitingMissionStart) {
+            lastNavigationStatus="Maparea manuală necesită misiunile oprite";return false
+        }
+        if(!sonarConnected || !sonar.liveGpsUsable) {
+            lastNavigationStatus="Conectează Kogger și așteaptă GPS 3D valid de la H743";return false
+        }
+        // A restarted GPS-only session is conservatively restored as PAUSED.
+        // With no Area Scan geometry there is no mission to resume; release
+        // only that local stopped scanner, never an H743 flight mode.
+        if(recoveredManual){sonarMapping.scanning=false;sonarMapping.paused=false}
+        if(!sonarMapping.startLiveMapping()) {
+            lastNavigationStatus="Maparea live nu a pornit; verifică limita de măsurători";return false
+        }
+        if(!scanCoordinator.checkpoint("live-bathymetry-start")) {
+            sonarMapping.stopLiveMapping()
+            lastNavigationStatus="Mapare oprită: nu pot salva starea bălții";return false
+        }
+        refreshLiveBathymetry()
+        lastNavigationStatus="BATIMETRIE LIVE • colectare GPS + Kogger • fără autopilot"
+        return true
+    }
+    function pauseLiveBathymetry() {
+        if(!sonarMapping.pauseLiveMapping())return false
+        refreshLiveBathymetry()
+        var saved=scanCoordinator.checkpoint("live-bathymetry-pause")
+        lastNavigationStatus=saved ? "Batimetrie live în pauză • salvată" :
+                                      "PAUZĂ • eroare la salvarea datelor"
+        return saved
+    }
+    function resumeLiveBathymetry() {
+        if(!sonarMapping.resumeLiveMapping()) {
+            lastNavigationStatus="Reluare blocată: verifică Kogger, GPS și limita de probe";return false
+        }
+        lastNavigationStatus="Batimetrie live reluată"
+        return true
+    }
+    function finishLiveBathymetry() {
+        if(sonar.replayMode || !sonarMapping.stopLiveMapping())return false
+        refreshLiveBathymetry()
+        var count=sonarMapping.rawSamples.length
+        var saved=scanCoordinator.checkpoint("live-bathymetry-stop")
+        lastNavigationStatus=saved
+            ? "Batimetrie live salvată • "+count+" probe GPS/sonar • "+scanCoordinator.bathymetryCells.length+" celule"
+            : "Maparea s-a oprit, dar salvarea a eșuat • nu dezinstala aplicația"
+        return saved
+    }
+    Timer {
+        interval:2500; repeat:true
+        running:!sonar.replayMode && scanCoordinator.lakeId.length>0 &&
+                ((sonarMapping.scanning && !sonarMapping.paused) ||
+                 (sonarMapping.liveMappingActive && !sonarMapping.liveMappingPaused))
+        onTriggered:root.refreshLiveBathymetry()
+    }
     Timer {
         interval:2000; repeat:true; running:sonar.replayMode
         onTriggered: if(replayMapping.rawSamples.length>=3)replayBathymetryModel.rebuild(replayMapping.rawSamples)
@@ -503,10 +639,13 @@ Item {
         depthM: root.depthM
         waterTempC: root.waterTempC
         sonarConnected: root.sonarConnected
+        liveGpsReady: sonar.liveGpsUsable
+        replayMode: sonar.replayMode
         externalSampleIngestion: true
         bottomHardness: root.bottomHardnessPercent
         bottomEchoStrength: root.bottomEchoStrength
         onCheckpointRequested: function(state) { scanCoordinator.checkpoint("sonar-mapping") }
+        onStatus: function(message) { root.lastNavigationStatus=message }
     }
     NavoScanCoordinator {
         id: scanCoordinator
@@ -526,7 +665,11 @@ Item {
             }
         }
         onStatus: function(message) { root.lastNavigationStatus = message }
-        onLakeActivated: function(id) { sessionSettings.activeLakeId=id; missionUploader.invalidate(); baitingController.targetWaypoint=null; if(!sonar.replayMode)sonar.nativeBridge.clear() }
+        onLakeActivated: function(id) {
+            sessionSettings.activeLakeId=id; missionUploader.invalidate(); baitingController.targetWaypoint=null
+            root.liveBathymetryPreviewSamples=[];root.liveBathymetryPreviewCount=0;root.liveBathymetryPreviewLakeId=""
+            if(!sonar.replayMode)sonar.nativeBridge.clear()
+        }
         onScanFinished: function(bathymetrySaved, sampleCount) {
             missionUploader.invalidate()
             root.awaitingMissionStart=false
@@ -578,6 +721,13 @@ Item {
         }
     }
     property var battery: vehicle && vehicle.batteries.count > 0 ? vehicle.batteries.get(0) : null
+    // Dashboard 4S pack voltage is measured H743/QGC telemetry, never an
+    // inferred state-of-charge percentage or an estimate from current.
+    readonly property real batteryVoltage: battery && battery.voltage
+        && battery.voltage.rawValue !== undefined && battery.voltage.rawValue !== null
+        ? Number(battery.voltage.rawValue) : NaN
+    readonly property bool batteryVoltageValid: root.linkAlive
+        && isFinite(root.batteryVoltage) && root.batteryVoltage > 0 && root.batteryVoltage <= 20
     property var waypointNames: persistence.waypointNames
     readonly property real depthM: isFinite(sonar.depthM) ? sonar.depthM : ((sonar.echoFresh || sonar.replayMode) ? sonar.processedBottomDepthM : NaN)
     readonly property real waterTempC: sonar.waterTempC
@@ -594,6 +744,15 @@ Item {
     property bool cameraConnected: false
     property bool cameraFullscreen: false
     property bool cameraPipEnabled: true
+    property bool sonarPipEnabled: false
+    function toggleSonarPip() {
+        // SONAR is now a lightweight dashboard preview, not the legacy basic page.
+        if (root.activePage !== 0) root.activePage = 0
+        root.sonarPipEnabled = !root.sonarPipEnabled
+        root.lastNavigationStatus = root.sonarPipEnabled
+            ? "Sonar PiP afișat • aceeași conexiune LIVE ca PRO și KGR"
+            : "Sonar PiP ascuns"
+    }
     function closeFullscreenCamera() {
         cameraPipEnabled = false
         cameraFullscreen = false
@@ -657,6 +816,57 @@ Item {
     property bool hopperStatusExpanded: false
     property bool mapFullscreen: false
     property bool headingOverlayOpen: false
+    // First prefer measured PWM *outputs* from the H743 SERVO_OUTPUT_RAW
+    // stream: these reflect actual actuator drive, but not hatch position.
+    // The Lua hopper mask and app request are display-only fallbacks.
+    function outputIndicatesOpen(pwm, closedUs, openUs) {
+        var v=Number(pwm), closed=Number(closedUs), opened=Number(openUs)
+        if (!isFinite(v) || v<800 || v>2200 || !isFinite(closed)
+                || !isFinite(opened) || Math.abs(opened-closed)<80) return false
+        return opened>closed ? v>=(opened+closed)/2 : v<=(opened+closed)/2
+    }
+    readonly property bool visualLeftHopperOpen: root.linkAlive && !sonar.replayMode &&
+        (h743Telemetry.hopperLeftUs>0
+         ? root.outputIndicatesOpen(h743Telemetry.hopperLeftUs,hopperSettings.leftClosed,hopperSettings.leftOpen)
+         : (h743Telemetry.hopperStateValid && (h743Telemetry.capabilities & 8))
+            ? (h743Telemetry.hopperMask & 1)!==0 : hopperBridge.leftOpen)
+    readonly property bool visualRightHopperOpen: root.linkAlive && !sonar.replayMode &&
+        (h743Telemetry.hopperRightUs>0
+         ? root.outputIndicatesOpen(h743Telemetry.hopperRightUs,hopperSettings.rightClosed,hopperSettings.rightOpen)
+         : (h743Telemetry.hopperStateValid && (h743Telemetry.capabilities & 8))
+            ? (h743Telemetry.hopperMask & 2)!==0 : hopperBridge.rightOpen)
+    // On this G20 setup RC7/RC16 signal native ArduPilot relays. Their PWM
+    // reports switch intent, not Relay contact position or lamp current.
+    function lightRcDemand(channel) {
+        if (!root.linkAlive || sonar.replayMode || !g20Controller.lastFrameMs
+                || !g20Controller.channels || g20Controller.channels.length < channel)
+            return false
+        var pwm = Number(g20Controller.channels[channel - 1])
+        return isFinite(pwm) && pwm >= 1800 && pwm <= 2100
+    }
+    readonly property bool visualHeadlightRequest:
+        !h743Telemetry.lightsValid && root.lightRcDemand(7)
+    readonly property bool visualPositionLightsRequest:
+        !h743Telemetry.lightsValid && root.lightRcDemand(16)
+    readonly property bool visualHeadlightReported:
+        root.linkAlive && !sonar.replayMode && h743Telemetry.lightsValid && h743Telemetry.headlightOn
+    readonly property bool visualPositionLightsReported:
+        root.linkAlive && !sonar.replayMode && h743Telemetry.lightsValid && h743Telemetry.positionLightsOn
+    // This is a display-only warning policy, NOT the physical RGB output.
+    readonly property bool visualWaterAlarm: root.linkAlive && !sonar.replayMode
+        && h743Telemetry.waterValid && h743Telemetry.waterDetected
+    readonly property bool visualTemperatureCritical: root.linkAlive && !sonar.replayMode
+        && ((h743Telemetry.temperatureValid && h743Telemetry.batteryTempC >= safetyManager.criticalTempC)
+            || (environmentSettings.alertsEnabled && h743Telemetry.interiorValid
+                && h743Telemetry.interiorTempC >= environmentSettings.temperatureLimit))
+    readonly property bool visualTemperatureWarning: root.linkAlive && !sonar.replayMode
+        && h743Telemetry.temperatureValid && h743Telemetry.batteryTempC >= safetyManager.warningTempC
+    readonly property string boatVirtualRgbState:
+        (visualWaterAlarm || visualTemperatureCritical) ? "critical"
+        : visualTemperatureWarning ? "warning"
+        : (visualLeftHopperOpen || visualRightHopperOpen) ? "hopper"
+        : (root.linkAlive && h743Telemetry.waterValid && h743Telemetry.temperatureValid)
+            ? "normal" : "unknown"
     property var offlineRegion: ({})
     property var offlineViewRequest: null
     function openOfflineMaps(region) { offlineRegion=region;mapMaximized=false;activePage=12 }
@@ -797,10 +1007,13 @@ Item {
     NavoH743Telemetry {
         id: h743Telemetry
         vehicle: root.vehicle
-        v3Profile: true // NAVO V3 receives only NV3* messages from H743
+        v3Profile: true // NAVO V3 receives NV3* sensors and passive SERVO_OUTPUT_RAW
+        leftHopperOutput: hopperSettings.leftOutput
+        rightHopperOutput: hopperSettings.rightOutput
     }
-    // Display-only priority: GPS_RAW_INT / GPS2_RAW yaw when valid and fresh;
-    // otherwise the H743's normal vehicle.heading. EKF/mode/failsafes untouched.
+    // UI priority: valid UM982 GNSS yaw -> EKF3-confirmed IST8310 compass
+    // fallback -> time-limited H743/EKF estimate (<=12s after absolute yaw).
+    // This selector does not alter EKF configuration, modes or failsafes.
     NavoGnssHeading {
         id: gnssHeading
         vehicle: root.vehicle
@@ -875,7 +1088,7 @@ Item {
         if(action==="CUVA_STANGA") { openHopper("stanga"); return }
         if(action==="CUVA_DREAPTA") { openHopper("dreapta"); return }
         if(action==="CUVE_AMBELE") { openHopper("ambele"); return }
-        if(action==="SONAR") { activePage=1; lastNavigationStatus="G20 "+control+" • SONAR"; return }
+        if(action==="SONAR") { root.toggleSonarPip(); lastNavigationStatus="G20 "+control+" • SONAR PiP"; return }
         if(action==="CAMERA") { activePage=5; cameraFullscreen=!cameraFullscreen; lastNavigationStatus="G20 "+control+" • CAMERA FAȚĂ"; return }
         if(action==="HOLD") { holdMission(); lastNavigationStatus="G20 "+control+" • HOLD"; return }
         if(action==="RTL") { homeRtlConfirm.open(); lastNavigationStatus="G20 "+control+" • confirmă RTL / ACASĂ"; return }
@@ -1366,7 +1579,7 @@ Item {
         readonly property real compassWidth: root.activePage===2 ? 40 : 46
         readonly property real telemetryScale: Math.max(0.76, Math.min(1,
             (width - 2*sideMargin - brandWidth - compassWidth - 8*itemGap - 8) / 570))
-        visible: root.activePage !== 10 && !(root.activePage===2 && root.mapMaximized)
+        visible: root.activePage !== 10 && root.activePage !== 13 && !(root.activePage===2 && root.mapMaximized)
         anchors.left: parent.left; anchors.right: parent.right; anchors.top: parent.top
         height: root.activePage===2 ? (root.mapMaximized ? 0 : 48) : 64
         color: "#071926"; border.color: "#13617a"; z: 2000
@@ -1420,7 +1633,7 @@ Item {
             }
             StatusPill { iconSource:"qrc:/qml/NavoSmart/icons/speed.svg"; title: "VITEZĂ"; value: vehicle && vehicle.groundSpeed ? Number(vehicle.groundSpeed.rawValue * 3.6).toFixed(1) + " km/h" : "--"; good: root.linkAlive && vehicle.groundSpeed && isFinite(Number(vehicle.groundSpeed.rawValue)) }
             StatusPill { iconSource:"qrc:/qml/NavoSmart/icons/target.svg"; title: "ȚINTĂ"; value: root.distanceToTarget > 0 ? Number(root.distanceToTarget).toFixed(0) + " m" : "--"; good: root.linkAlive && isFinite(root.distanceToTarget) && root.distanceToTarget > 0 }
-            StatusPill { pillWidth:82; iconSource:"qrc:/qml/NavoSmart/icons/battery.svg"; title: "BATERIE"; value: root.linkAlive && battery && battery.percentRemaining && isFinite(Number(battery.percentRemaining.rawValue)) && Number(battery.percentRemaining.rawValue)>=0 ? Number(battery.percentRemaining.rawValue).toFixed(0) + "%" : "--"; good: root.linkAlive && battery && battery.percentRemaining && Number(battery.percentRemaining.rawValue)>20; interactive:true; onClicked:dashboardDetails.showSection("battery") }
+            StatusPill { pillWidth:86; iconSource:"qrc:/qml/NavoSmart/icons/battery.svg"; title: "BATERIE"; value: root.batteryVoltageValid ? root.batteryVoltage.toFixed(2) + " V" : "--"; good: root.batteryVoltageValid; interactive:true; onClicked:dashboardDetails.showSection("battery") }
             TemperaturePill {
                 pillWidth: 96
                 batteryValid: root.linkAlive && h743Telemetry.connected && h743Telemetry.temperatureValid && isFinite(h743Telemetry.batteryTempC)
@@ -1440,6 +1653,13 @@ Item {
                 rollDeg: root.rollDeg
                 pitchDeg: root.pitchDeg
                 expanded: false
+                leftHopperOpen: root.visualLeftHopperOpen
+                rightHopperOpen: root.visualRightHopperOpen
+                headlightOn: root.visualHeadlightReported
+                positionLightsOn: root.visualPositionLightsReported
+                headlightRequested: root.visualHeadlightRequest
+                positionLightsRequested: root.visualPositionLightsRequest
+                virtualRgbState: root.boatVirtualRgbState
                 onToggleRequested: root.headingOverlayOpen = !root.headingOverlayOpen
             }
         }
@@ -1551,7 +1771,15 @@ Item {
                     GnssLine { name: "Sursă orientare"; value: gnssHeading.headingSource }
                     Rectangle { Layout.fillWidth: true; height: 1; color: "#174e68" }
                     GnssLine { name: "Heading GNSS dual-antenă"; value: gnssHeading.gpsYawValid ? Number(gnssHeading.gpsYawDeg).toFixed(2) + "°" : "--" }
-                    GnssLine { name: "Heading H743 (rezervă)"; value: root.vehicle && root.vehicle.heading && root.linkAlive && isFinite(Number(root.vehicle.heading.rawValue)) ? Number(root.vehicle.heading.rawValue).toFixed(2) + "°" : "--" }
+                    GnssLine { name: "Busolă externă / IST8310"; value: gnssHeading.compassFallbackActive ? Number(gnssHeading.selectedHeadingDeg).toFixed(2) + "° (EKF3)" : "--" }
+                    GnssLine { name: "H743 / EKF (estimare)"; value: root.vehicle && root.vehicle.heading && root.linkAlive && isFinite(Number(root.vehicle.heading.rawValue)) ? Number(root.vehicle.heading.rawValue).toFixed(2) + "°" : "--" }
+                    GnssLine { name: "Rezervă magnetică"; value: gnssHeading.compassHealthy ? "Magnetometru HEALTHY" : "Indisponibil / nevalidat" }
+                    GnssLine { name: "EKF3 yaw source"; value: gnssHeading.ekfYawStatus }
+                    Label { Layout.fillWidth: true; text: gnssHeading.compassIdentity; color: "#a9d9ed"; font.pixelSize: 11; wrapMode: Text.WordWrap }
+                    Label { Layout.fillWidth: true; text: gnssHeading.compassUseStatus; color: "#a9d9ed"; font.pixelSize: 11; wrapMode: Text.WordWrap }
+                    Label { Layout.fillWidth: true; text: gnssHeading.compassPriorityStatus; color: "#a9d9ed"; font.pixelSize: 11; wrapMode: Text.WordWrap }
+                    Label { Layout.fillWidth: true; text: gnssHeading.compassStatus; color: gnssHeading.compassFallbackActive ? "#31d6a5" : "#ffd166"; font.pixelSize: 11; wrapMode: Text.WordWrap }
+                    Label { Layout.fillWidth: true; text: gnssHeading.parameterReadStatus; color: "#9cc4d7"; font.pixelSize: 10; wrapMode: Text.WordWrap }
                     GnssLine { name: "Vechime orientare GNSS"; value: gnssHeading.gpsYawValid ? String(gnssHeading.gpsYawAgeMs) + " ms" : "--" }
                     Label { Layout.fillWidth: true; text: gnssHeading.headingDetail; color: gnssHeading.gpsYawValid ? "#31d6a5" : "#ffd166"; wrapMode: Text.WordWrap; font.pixelSize: 11 }
                     Rectangle { Layout.fillWidth: true; height: 1; color: "#174e68" }
@@ -1574,6 +1802,19 @@ Item {
                     }
                     RowLayout {
                         Layout.fillWidth: true
+                        Button {
+                            objectName: "gnssCompassEkfRefresh"
+                            text: gnssHeading.parameterRefreshPending ? "Se citește…" : "Reverifică busola și EKF3"
+                            enabled: root.linkAlive && !!root.vehicle && !gnssHeading.parameterRefreshPending
+                            implicitHeight: 34
+                            onClicked: gnssHeading.requestDiagnosticParameters()
+                            background: Rectangle { radius: 9; color: "#103044"; border.color: "#20d9ed" }
+                            contentItem: Label {
+                                text: parent.text; color: parent.enabled ? "#20d9ed" : "#7598a8"
+                                font.pixelSize: 11; horizontalAlignment: Text.AlignHCenter
+                                verticalAlignment: Text.AlignVCenter; elide: Text.ElideRight
+                            }
+                        }
                         Item { Layout.fillWidth: true }
                         Button {
                             text: "Verifică GPS"
@@ -1582,7 +1823,7 @@ Item {
                                 if (!root.vehicle) gnssDiagnostic.checkResult = "H743 nu este conectat. Verifică MAVLink."
                                 else if (!root.vehicle.gps) gnssDiagnostic.checkResult = "H743 conectat, dar nu raportează GPS. Verifică UART, alimentarea UM982 și SERIALx_PROTOCOL."
                                 else if (Number(root.vehicle.gps.lock.rawValue) < 3) gnssDiagnostic.checkResult = "GPS raportat, fără fix 3D. Verifică antenele și vizibilitatea cerului."
-                                else if (!gnssHeading.gpsYawValid) gnssDiagnostic.checkResult = "GPS are fix, dar nu există GPS yaw valid de la antenele duale. Momentan orientarea bărcii folosește H743 ca rezervă. Verifică GPS1_TYPE=25, EK3_SRC1_YAW și antenele."
+                                else if (!gnssHeading.gpsYawValid) gnssDiagnostic.checkResult = "Yaw GNSS dual-antenă invalid. Sursă curentă: " + gnssHeading.headingSource + ". " + gnssHeading.compassStatus + ". Verifică GPS1_TYPE=25 și antenele."
                                 else gnssDiagnostic.checkResult = "Orientare GNSS validă (" + gnssHeading.headingSource + "): " + Number(gnssHeading.gpsYawDeg).toFixed(2) + "°. Identitatea fizică UM982 se validează separat."
                             }
                             background: Rectangle { radius: 9; color: "#103044"; border.color: "#20d9ed" }
@@ -1625,12 +1866,12 @@ Item {
         }
     }
 
-    NavoHeadingCompass { id:headingCompassOverlay; visible:root.headingOverlayOpen && root.activePage !== 10; expanded:true; width:260; height:260; anchors.top:header.bottom; anchors.right:parent.right; anchors.topMargin:12; anchors.rightMargin:88; z:6000; headingDeg:root.headingDeg; headingSource:root.headingSource; waypointBearingDeg:root.waypointBearingDeg; rollDeg:root.rollDeg; pitchDeg:root.pitchDeg; onToggleRequested:root.headingOverlayOpen=false }
+    NavoHeadingCompass { id:headingCompassOverlay; visible:root.headingOverlayOpen && root.activePage !== 10 && root.activePage !== 13; expanded:true; width:260; height:260; anchors.top:header.bottom; anchors.right:parent.right; anchors.topMargin:12; anchors.rightMargin:88; z:6000; headingDeg:root.headingDeg; headingSource:root.headingSource; waypointBearingDeg:root.waypointBearingDeg; rollDeg:root.rollDeg; pitchDeg:root.pitchDeg; leftHopperOpen:root.visualLeftHopperOpen; rightHopperOpen:root.visualRightHopperOpen; headlightOn:root.visualHeadlightReported; positionLightsOn:root.visualPositionLightsReported; headlightRequested:root.visualHeadlightRequest; positionLightsRequested:root.visualPositionLightsRequest; virtualRgbState:root.boatVirtualRgbState; onToggleRequested:root.headingOverlayOpen=false }
 
     Rectangle {
         id: sidebar
         anchors.left: parent.left; anchors.top: header.bottom; anchors.bottom: parent.bottom
-        visible: !root.mapMaximized && root.activePage !== 10
+        visible: !root.mapMaximized && root.activePage !== 10 && root.activePage !== 13
         width: root.width < 1100 ? 64 : 72; color: "#071926"; border.color: "#174e68"
         Flickable {
             anchors.fill: parent
@@ -1645,8 +1886,13 @@ Item {
                 width: parent.width
                 spacing: Math.max(3, Math.min(8, (sidebar.height - 44 - 10 * 36) / 11))
                 NavButton { text: "HARTA"; iconSource: "qrc:/qml/NavoSmart/icons/map.svg"; active: root.activePage === 0; onClicked: root.activePage = 0 }
-                NavButton { text: "SONAR"; iconSource: "qrc:/qml/NavoSmart/icons/sonar.svg"; active: root.activePage === 1; onClicked: root.activePage = 1 }
-                NavButton { text: "SONAR PRO"; proBadge: true; iconSource: "qrc:/qml/NavoSmart/icons/sonar.svg"; active: root.activePage === 10; onClicked: root.activePage = 10 }
+                NavButton {
+                    text: "SONAR"; iconSource: "qrc:/qml/NavoSmart/icons/sonar.svg"
+                    active: root.activePage === 0 && root.sonarPipEnabled
+                    onClicked: root.toggleSonarPip()
+                }
+                NavButton { text: "PRO"; proBadge: true; badgeLabel: "KGR"; iconSource: "qrc:/qml/NavoSmart/icons/sonar.svg"; active: root.activePage === 10; onClicked: root.activePage = 10 }
+                NavButton { text:"PRO KGR";proBadge:true;badgeLabel:"PRO";iconSource:"qrc:/qml/NavoSmart/icons/sonar.svg";active:root.activePage===13;onClicked:root.activePage=13 }
                 NavButton { text: "MISIUNI"; iconSource: "qrc:/qml/NavoSmart/icons/scan.svg"; active: root.activePage === 2; onClicked: root.activePage = 2 }
                 NavButton { text: "PUNCTE PESCUIT"; iconSource: "qrc:/qml/NavoSmart/icons/fish.svg"; active: root.activePage === 3; onClicked: root.activePage = 3 }
                 NavButton { text:"HĂRȚI OFFLINE";iconSource:"qrc:/qml/NavoSmart/icons/save.svg";active:root.activePage===12;onClicked:{if(root.mapController)root.offlineRegion=root.mapController.offlineRegion();root.activePage=12} }
@@ -1665,9 +1911,9 @@ Item {
     NavoMissionStatus {
         id:missionStrip
         visible:root.actionActive || root.activePage===2
-        anchors.left:root.mapMaximized || root.activePage===10 ? parent.left : sidebar.right
+        anchors.left:root.mapMaximized || root.activePage===10 || root.activePage===13 ? parent.left : sidebar.right
         anchors.right:parent.right
-        anchors.top:root.activePage===10 ? parent.top : header.bottom
+        anchors.top:root.activePage===10 || root.activePage===13 ? parent.top : header.bottom
         height:visible ? implicitHeight : 0
         z:6001
         active:root.actionActive
@@ -1687,19 +1933,20 @@ Item {
     }
     Rectangle {
         id: content
-        anchors.left: root.mapMaximized || root.activePage === 10 ? parent.left : sidebar.right; anchors.right: parent.right; anchors.top: missionStrip.bottom; anchors.bottom: parent.bottom
+        anchors.left: root.mapMaximized || (root.activePage === 10 || root.activePage === 13) ? parent.left : sidebar.right; anchors.right: parent.right; anchors.top: missionStrip.bottom; anchors.bottom: parent.bottom
         // Fullscreen sonar controls must render above the Dashboard header (z: 2000).
-        z: root.activePage === 10 ? 3000 : 0
+        z: (root.activePage === 10 || root.activePage === 13) ? 3000 : 0
         color: root.bg
         Loader {
             Accessible.role: Accessible.Pane
             Accessible.name: status === Loader.Ready ? "Pagina " + root.activePageName : "Se încarcă pagina"
-            anchors.fill: parent; anchors.margins: root.activePage === 10 ? 0 : 10
-            sourceComponent: root.activePage === 12 ? offlineMapsPage :
+            anchors.fill: parent; anchors.margins: (root.activePage === 10 || root.activePage === 13) ? 0 : 10
+            sourceComponent: root.activePage === 14 ? offlineLabPage :
+                             root.activePage === 12 ? offlineMapsPage :
                              root.activePage === 11 ? journalPage :
                              root.activePage === 0 ? mapPage :
-                             root.activePage === 1 ? sonarPage :
                              root.activePage === 10 ? sonarProPage :
+                             root.activePage === 13 ? koggerSonarPage :
                              root.activePage === 2 ? areaPage :
                              root.activePage === 3 ? fishingPage :
                              root.activePage === 4 ? lakesPage :
@@ -1731,6 +1978,35 @@ Item {
         onCloseRequested: root.cameraPipEnabled=false
     }
 
+
+    // SONAR PiP stays on the map, below the camera PiP on the right.
+    // Loader.active=false destroys the native plot when closed: zero hidden
+    // timers/raster work and no duplicate TCP/UDP connection or decoder.
+    Loader {
+        id: persistentSonarPip
+        objectName: "dashboardSonarPipLoader"
+        parent: root
+        z: 901
+        active: root.activePage === 0 && root.sonarPipEnabled
+        visible: active
+        anchors.right: parent.right
+        anchors.rightMargin: root.activePage === 0 ? 88 : 16
+        anchors.bottom: parent.bottom
+        anchors.bottomMargin: 13
+        width: persistentCameraPip.visible ? persistentCameraPip.width
+            : Math.max(168, Math.min(215, root.width * 0.16))
+        height: Math.min(135, Math.max(100, root.height * 0.18))
+        sourceComponent: Component {
+            NavoSonarPip {
+                anchors.fill: parent
+                sonar: sonar
+                onCloseRequested: {
+                    root.sonarPipEnabled = false
+                    root.lastNavigationStatus = "Sonar PiP ascuns"
+                }
+            }
+        }
+    }
 
     Component {
         id: mapPage
@@ -1773,7 +2049,11 @@ Item {
                 nativeSurfaceBridge: sonar.nativeBridge
                 bathymetryCells: root.displayBathymetryCells
                         replayPreview: sonar.replayMode || (!root.vehicle && sonarMapping.trackCoordinates.length>0)
-                        replayTrack: sonar.replayMode ? replayMapping.trackCoordinates : sonarMapping.trackCoordinates
+                        replayTrack: sonar.replayMode
+                            ? (root.indexedReplayRoute.length > 1 ? root.indexedReplayRoute : replayMapping.trackCoordinates)
+                            : sonarMapping.trackCoordinates
+                        replayCursorCoordinate: root.replaySelectionCoordinate
+                        replayCursorColumn: root.replaySelectionColumn
                 baitingController: root.mapBaitingController
                 areaScanController: root.mapAreaScanController
                 savedDepthM: root.depthM
@@ -1837,7 +2117,15 @@ Item {
                 }
                 MiniStatus { iconSource:"qrc:/qml/NavoSmart/icons/autopilot.svg"; title:"AP"; value:vehicle?"ON":"OFF"; good:!!vehicle }
                 MiniStatus { iconSource:"qrc:/qml/NavoSmart/icons/lan.svg"; title:"LAN"; value:root.verifiedLanOnline?"ON":"?"; good:root.verifiedLanOnline;clickable:true;toolTipText:lanService.status;onClicked:{root.settingsStartTab=2;root.activePage=6;root.lastNavigationStatus=lanService.status} }
-                MiniStatus { iconSource:"qrc:/qml/NavoSmart/icons/sonar.svg"; title:"SONAR"; value:root.sonarConnected?"ON":"OFF"; good:root.sonarConnected }
+                MiniStatus {
+                    iconSource:"qrc:/qml/NavoSmart/icons/sonar.svg"
+                    title:"SONAR"
+                    value:root.sonarConnected?"ON":"OFF"
+                    good:root.sonarConnected
+                    clickable:true
+                    toolTipText:root.sonarPipEnabled ? "Ascunde Sonar PiP" : "Afișează Sonar PiP"
+                    onClicked:root.toggleSonarPip()
+                }
                 MiniStatus { iconSource:"qrc:/qml/NavoSmart/icons/navigate.svg";title:"ANCORĂ";value:digitalAnchor.active?"CERUTĂ":"OFF";good:digitalAnchor.guidedConfirmed;clickable:true;toolTipText:digitalAnchor.active?"Dezactivează ancora GPS și solicită HOLD":"Menține poziția GPS curentă";onClicked:root.toggleDigitalAnchor() }
                 MiniStatus {
                     iconSource:"qrc:/qml/NavoSmart/icons/camera.svg"; title:"CAM"; value:root.cameraConnected?"ON":"OFF"; good:root.cameraConnected
@@ -1858,16 +2146,29 @@ Item {
         }
     }
 
+    // B V2: clean full-screen Epoch view and independent Kogger-style rails.
     Component {
         id: sonarProPage
+        NavoKoggerSonar {
+            chartSource: sonar
+            onClosed: root.activePage = 0
+        }
+    }
+
+    // KGR: advanced Sonar PRO functions on the exact same shared live controller.
+    Component {
+        id: koggerSonarPage
         NavoSonarPro {
-            id:sonarProView
+            id:sonarKgrView
             activeLakeId:scanCoordinator.lakeId
-            onSonarPointRequested:function(entry,name,note,prepareMission){root.saveSonarPoint(sonarProView,entry,name,note,prepareMission)}
+            onSonarPointRequested:function(entry,name,note,prepareMission){root.saveSonarPoint(sonarKgrView,entry,name,note,prepareMission)}
             chartSource: sonar
             vehicle: root.vehicle
             planController: root.planController
-            boatTrack: sonar.replayMode ? replayMapping.trackCoordinates : root.proBoatTrack
+            boatTrack: sonar.replayMode
+                ? (root.indexedReplayRoute.length > 1 ? root.indexedReplayRoute : replayMapping.trackCoordinates)
+                : root.proBoatTrack
+            replayCursorCoordinate: root.replaySelectionCoordinate
             plannedTrack: areaScanController.generatedPoints
             replaySaveStatus: root.replaySaveStatus
             replaySampleCount: replayMapping.rawSamples.length
@@ -1886,85 +2187,6 @@ Item {
             chartOffsetMeters: sonar.chartOffsetMeters
             chartRangeMeters: sonar.chartRangeMeters
             chartRawByteCount: sonar.chartRawByteCount
-        }
-    }
-
-    Component {
-        id: sonarPage
-        Item {
-            Rectangle { anchors.fill: parent; radius: 8; color: root.panel; border.color: root.line }
-            ColumnLayout {
-                anchors.fill: parent; anchors.margins: 12; spacing: 8
-                Label { text: "KOGGER SONAR"; color: root.text; font.pixelSize: 18; font.bold: true }
-                NavoSonarCard {
-                    Layout.fillWidth: true; Layout.preferredHeight: 150
-                    connected: root.sonarConnected; depthM: root.depthM; waterTempC: root.waterTempC
-                    echoSamples: sonar.echoSamples
-                    onOpenFullSonar: fullSonar.open()
-                }
-                Label {
-                    Layout.fillWidth: true
-                    text: root.sonarConnected ? "Sonar conectat • apasă MĂREȘTE pentru ecogramă" : "Kogger offline • apasă MĂREȘTE pentru ecogramă și conexiune"
-                    color: root.muted
-                    wrapMode: Text.WordWrap
-                }
-                Item { Layout.fillHeight: true }
-            }
-            NavoSonarFullScreen {
-                    id: fullSonar
-                    parent: Overlay.overlay
-                    connected: root.sonarConnected; depthM: root.depthM; waterTempC: root.waterTempC
-                    echoSamples: sonar.echoSamples
-                    transport: sonar
-                    fishHotspots: fishStore.hotspots
-                    speedMps: root.vehicle && root.vehicle.groundSpeed ? root.vehicle.groundSpeed.rawValue : NaN
-                    latitude: root.vehicle && root.vehicle.coordinate && root.vehicle.coordinate.isValid ? root.vehicle.coordinate.latitude : NaN
-                    longitude: root.vehicle && root.vehicle.coordinate && root.vehicle.coordinate.isValid ? root.vehicle.coordinate.longitude : NaN
-                    onSaveWaypointRequested: function(latitude, longitude, depth, temp) {
-                        if(!root.requireActiveLakeForPointSave()) return
-                        var spot=fishingSpots.saveSpot(QtPositioning.coordinate(latitude,longitude),depth,temp,"","",null)
-                        if(spot){scanCoordinator.checkpoint("sonar-fishing-spot");root.lastNavigationStatus="Punct sonar salvat: "+spot.name}
-                    }
-                    onRecordingRequested: function(start) {
-                        if(start) {
-                            if(!scanCoordinator.lakeId.length) {
-                                fullSonar.recording=false
-                                root.lastNavigationStatus="Înregistrare sonar blocată: selectează o baltă"
-                                return
-                            }
-                            if(scanCoordinator.state==="SCANNING") {
-                                fullSonar.recording=false
-                                root.lastNavigationStatus="Area Scan înregistrează deja datele sonar"
-                                return
-                            }
-                            sonarMapping.startScan()
-                            if(!sonarMapping.scanning) fullSonar.recording=false
-                            else {
-                                scanCoordinator.state="MANUAL_SONAR"
-                                scanCoordinator.checkpoint("manual-sonar-start")
-                                root.lastNavigationStatus="Înregistrare sonar pornită • GPS + adâncime + temperatură"
-                            }
-                        } else {
-                            if(scanCoordinator.state==="MANUAL_SONAR" && sonarMapping.scanning) {
-                                sonarMapping.finishAndBuild()
-                                var manualBathyOk=false
-                                if(sonarMapping.rawSamples.length>=3 && bathymetryModel && bathymetryModel.rebuild) {
-                                    var manualCells=bathymetryModel.rebuild(sonarMapping.rawSamples)
-                                    if(manualCells!==undefined && manualCells!==null) {
-                                        scanCoordinator.bathymetryCells=manualCells
-                                        manualBathyOk=true
-                                    }
-                                }
-                                sonarMapping.markBathymetrySaved(manualBathyOk)
-                                scanCoordinator.state="IDLE"
-                                var manualSaved=scanCoordinator.checkpoint("manual-sonar-stop")
-                                root.lastNavigationStatus=manualSaved
-                                        ? ("Înregistrare sonar oprită • "+sonarMapping.rawSamples.length+" măsurători salvate"+(manualBathyOk?" • batimetrie generată":" • batimetrie indisponibilă"))
-                                        : "Înregistrare sonar oprită • EROARE la salvarea sesiunii"
-                            }
-                        }
-                    }
-                }
         }
     }
 
@@ -2170,7 +2392,11 @@ Item {
                             nativeSurfaceBridge: sonar.nativeBridge
                 bathymetryCells: root.displayBathymetryCells
                         replayPreview: sonar.replayMode || (!root.vehicle && sonarMapping.trackCoordinates.length>0)
-                        replayTrack: sonar.replayMode ? replayMapping.trackCoordinates : sonarMapping.trackCoordinates
+                        replayTrack: sonar.replayMode
+                            ? (root.indexedReplayRoute.length > 1 ? root.indexedReplayRoute : replayMapping.trackCoordinates)
+                            : sonarMapping.trackCoordinates
+                        replayCursorCoordinate: root.replaySelectionCoordinate
+                        replayCursorColumn: root.replaySelectionColumn
                             baitingController: root.mapBaitingController
                             areaScanController: root.mapAreaScanController
                             savedDepthM: root.depthM
@@ -2338,7 +2564,11 @@ Item {
                         vehicle:root.vehicle; planController:root.planController; waypointNames:root.waypointNames
                         fishModel:fishStore; fishingSpotsModel:fishingSpots; nativeSurfaceMesh:root.displayNativeSurfaceMesh; nativeSurfaceBridge:sonar.nativeBridge; bathymetryCells:root.displayBathymetryCells
                         replayPreview: sonar.replayMode || (!root.vehicle && sonarMapping.trackCoordinates.length>0)
-                        replayTrack: sonar.replayMode ? replayMapping.trackCoordinates : sonarMapping.trackCoordinates
+                        replayTrack: sonar.replayMode
+                            ? (root.indexedReplayRoute.length > 1 ? root.indexedReplayRoute : replayMapping.trackCoordinates)
+                            : sonarMapping.trackCoordinates
+                        replayCursorCoordinate: root.replaySelectionCoordinate
+                        replayCursorColumn: root.replaySelectionColumn
                         baitingController: root.mapBaitingController; areaScanController: root.mapAreaScanController
                         savedDepthM:root.depthM; savedWaterTempC:root.waterTempC; showStatusHint:false
                         maximized:fishingPageRoot.mapExpanded
@@ -2843,7 +3073,11 @@ Item {
                         nativeSurfaceBridge: sonar.nativeBridge
                 bathymetryCells: root.displayBathymetryCells
                         replayPreview: sonar.replayMode || (!root.vehicle && sonarMapping.trackCoordinates.length>0)
-                        replayTrack: sonar.replayMode ? replayMapping.trackCoordinates : sonarMapping.trackCoordinates
+                        replayTrack: sonar.replayMode
+                            ? (root.indexedReplayRoute.length > 1 ? root.indexedReplayRoute : replayMapping.trackCoordinates)
+                            : sonarMapping.trackCoordinates
+                        replayCursorCoordinate: root.replaySelectionCoordinate
+                        replayCursorColumn: root.replaySelectionColumn
                         baitingController: root.mapBaitingController
                         areaScanController: root.mapAreaScanController
                         savedDepthM: root.depthM
@@ -2911,18 +3145,14 @@ Item {
             Rectangle { anchors.fill:parent; radius:8; color:root.panel; border.color:root.line }
             RowLayout {
                 anchors.fill:parent; anchors.margins:root.responsiveMargin; spacing:root.responsiveGap
-                ColumnLayout {
+                ScrollView {
                     Layout.fillWidth:true; Layout.fillHeight:true; Layout.preferredWidth:1
+                    clip:true
+                    contentWidth:availableWidth
                     NavoFailsafePanel {
-                        Layout.fillWidth:true
-                        Layout.alignment:Qt.AlignTop
+                        width:parent.width
                         controller:failsafeController
                     }
-                    Label {
-                        Layout.fillWidth:true; wrapMode:Text.WordWrap; color:root.muted; font.pixelSize:11
-                        text:"Link G20: HOLD după timpul configurat. GPS: așteaptă recuperarea; HOME/RTL este cerut numai după revenirea unei poziții GPS valide."
-                    }
-                    Item { Layout.fillHeight:true }
                 }
                 Rectangle {
                     Layout.fillWidth:true; Layout.fillHeight:true; Layout.preferredWidth:1
@@ -2944,15 +3174,69 @@ Item {
     Component {
         id: bathymetryPage
         Item {
+            Rectangle {
+                id: liveBathyBar
+                objectName: "navoLiveBathymetryControls"
+                z: 2
+                anchors.left:parent.left;anchors.right:parent.right;anchors.top:parent.top
+                height:50;radius:7;color:"#101f2d";border.color:"#2c5971"
+                RowLayout {
+                    anchors.fill:parent;anchors.leftMargin:8;anchors.rightMargin:8;spacing:6
+                    Label {
+                        Layout.fillWidth:true;elide:Text.ElideRight
+                        color:root.sonarController.liveGpsUsable ? "#7adca8" : "#a9bed0"
+                        font.pixelSize:11
+                        text:sonar.replayMode ? "REPLAY • numai citire" :
+                            !scanCoordinator.lakeId.length ? "Selectează o baltă" :
+                            "BATIMETRIE " + (sonarMapping.liveMappingActive ?
+                            (sonarMapping.liveMappingPaused ? "PAUZĂ" : "LIVE") : "GPS + SONAR") +
+                            " • " + sonarMapping.rawSamples.length + " probe / " +
+                            scanCoordinator.bathymetryCells.length + " celule"
+                    }
+                    Button {
+                        objectName:"liveBathymetryToggle"
+                        implicitHeight:34;implicitWidth:root.compactUi?65:90
+                        text:sonarMapping.liveMappingActive ?
+                            (sonarMapping.liveMappingPaused ? "REIA" : "PAUZĂ") : "PORNEȘTE"
+                        enabled:!sonar.replayMode && scanCoordinator.lakeId.length>0 &&
+                            (sonarMapping.liveMappingActive ?
+                             (sonarMapping.liveMappingPaused ? sonar.liveGpsUsable && root.sonarConnected : true) :
+                             sonar.liveGpsUsable && root.sonarConnected &&
+                             (scanCoordinator.state==="IDLE" || scanCoordinator.state==="COMPLETE" ||
+                              (scanCoordinator.state==="PAUSED" &&
+                               areaScanController.generatedPoints.length===0 &&
+                               sonarMapping.scanning && sonarMapping.paused)))
+                        onClicked: {
+                            if(!sonarMapping.liveMappingActive)root.startLiveBathymetry()
+                            else if(sonarMapping.liveMappingPaused)root.resumeLiveBathymetry()
+                            else root.pauseLiveBathymetry()
+                        }
+                    }
+                    Button {
+                        objectName:"liveBathymetrySave"
+                        implicitHeight:34;implicitWidth:root.compactUi?80:125
+                        text:root.compactUi?"SALVEAZĂ":"OPREȘTE + SALVEAZĂ"
+                        enabled:!sonar.replayMode && sonarMapping.liveMappingActive
+                        onClicked:root.finishLiveBathymetry()
+                    }
+                }
+            }
             NavoBathymetry3D {
-                anchors.fill: parent
-                // Use the active/restored lake session, not the global sonar history.
-                // restoreLake() repopulates rawSamples from the selected lake checkpoint.
-                samples: sonar.replayMode ? replayMapping.rawSamples : sonarMapping.rawSamples
-                boatTrack: sonar.replayMode ? replayMapping.trackCoordinates : (sonarMapping.trackCoordinates.length ? sonarMapping.trackCoordinates : root.coordinatesFromSonarSamples(sonarMapping.rawSamples))
+                anchors.fill:parent
+                anchors.topMargin:liveBathyBar.height+2
+                // A bounded snapshot updates every 2.5s while mapping, not
+                // one expensive 3D mesh rebuild on every individual ping.
+                samples: sonar.replayMode ? replayMapping.rawSamples :
+                    ((sonarMapping.scanning || sonarMapping.liveMappingActive) &&
+                     root.liveBathymetryPreviewSamples.length ?
+                     root.liveBathymetryPreviewSamples : sonarMapping.rawSamples)
+                boatTrack: sonar.replayMode ? replayMapping.trackCoordinates :
+                    (sonarMapping.trackCoordinates.length ? sonarMapping.trackCoordinates :
+                     root.coordinatesFromSonarSamples(sonarMapping.rawSamples))
+                nativeSurfaceMesh: root.displayNativeSurfaceMesh
                 fishingSpots: sonar.replayMode ? [] : root.fishingSpotsController.fishingSpots
                 fishDetections: sonar.replayMode ? [] : root.fishDetections
-                onOpenSonarRequested: root.activePage = 1
+                onOpenSonarRequested: root.activePage = 10
             }
         }
     }
@@ -2986,13 +3270,26 @@ Item {
     }
 
     Component {
+        id: offlineLabPage
+        NavoOfflineLab {
+            anchors.fill:parent
+            onReplayFileSelected:function(fileUrl){root.openLabRecording(fileUrl)}
+            onCloseRequested:{root.settingsStartTab=1;root.activePage=6}
+        }
+    }
+
+    Component {
         id: settingsPage
         NavoSettingsV3 {
             anchors.fill: parent
             backupStore: persistence
+            offlineLabAllowed:root.offlineLabAllowed
+            onOfflineLabRequested:root.openOfflineLab()
             backupAllowed: !root.actionActive && !(root.vehicle && root.vehicle.armed) && !sonar.recording
             backupStartupStatus: typeof navoBackupStartupStatus === "undefined" ? "" : navoBackupStartupStatus
             vehicleConnected:root.linkAlive && !!root.vehicle
+            virtualRgbStatus: root.boatVirtualRgbState
+            physicalRgbDiagnostic: "Citește NAVO RGB în MAVLink Messages; nu există feedback electric de la WS2811."
             connectivity:connectivityController
             lanDiagnostics:lanService
             selectedTab:root.settingsStartTab
@@ -3161,6 +3458,7 @@ Item {
         Accessible.name: text
         property bool active: false
         property bool proBadge: false
+        property string badgeLabel: "PRO"
         property url iconSource: ""
         // Mouse hover on desktop, sustained touch on Android/G20.
         property bool longPressHint: false
@@ -3198,7 +3496,7 @@ Item {
                 border.color: "#21b7ff"
                 Label {
                     anchors.centerIn: parent
-                    text: "PRO"; font.pixelSize: 9; font.bold: true
+                    text: parent.parent.parent.badgeLabel; font.pixelSize: 9; font.bold: true
                     color: parent.parent.active ? "#061824" : "#e1faff"
                 }
             }
