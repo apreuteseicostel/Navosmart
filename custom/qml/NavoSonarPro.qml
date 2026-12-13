@@ -25,6 +25,14 @@ Rectangle {
     property bool useKoggerOriginal: true
     property int koggerZoom: 1
     property real koggerPosition: 0.5
+    property var replayCursorCoordinate: QtPositioning.coordinate()
+    onKoggerPositionChanged: {
+        if (chartSource && chartSource.replayMode) chartSource.replayViewPosition = koggerPosition
+    }
+    onKoggerInspectorEpochChanged: {
+        if (chartSource && chartSource.replayMode && koggerInspectorEpoch > 0 && koggerPlot.indexedColumns > 1)
+            chartSource.replayViewPosition = (koggerInspectorEpoch - 1) / (koggerPlot.indexedColumns - 1)
+    }
     property int koggerPalette: 0
     property real koggerDepthRange: 50
     property int koggerInspectorEpoch: -1
@@ -829,7 +837,9 @@ Rectangle {
                         zoomLevel: 17
                         function followBoat() {
                             if(root.replayMode) {
-                                if(root.boatTrack.length) center=root.boatTrack[root.boatTrack.length-1]
+                                if(root.replayCursorCoordinate && root.replayCursorCoordinate.isValid)
+                                    center=root.replayCursorCoordinate
+                                else if(root.boatTrack.length) center=root.boatTrack[root.boatTrack.length-1]
                                 return
                             }
                             if(root.vehicle && root.vehicle.coordinate && root.vehicle.coordinate.isValid)
@@ -837,6 +847,7 @@ Rectangle {
                         }
                         Component.onCompleted: followBoat()
                         Connections { target: root; function onBoatTrackChanged() { if(root.replayMode) liveMap.followBoat() } }
+                        Connections { target: root; function onReplayCursorCoordinateChanged() { if(root.replayMode) liveMap.followBoat() } }
                         Connections { target: root.vehicle; function onCoordinateChanged() { liveMap.followBoat() } }
                     }
                     MapPolyline {
@@ -857,7 +868,11 @@ Rectangle {
                     MapQuickItem {
                         objectName: "sonarProBoatMarker"
                         parent: liveMap
-                        coordinate: root.replayMode ? (root.boatTrack.length ? root.boatTrack[root.boatTrack.length-1] : QtPositioning.coordinate()) : (root.vehicle ? root.vehicle.coordinate : QtPositioning.coordinate())
+                        coordinate: root.replayMode
+                            ? (root.replayCursorCoordinate && root.replayCursorCoordinate.isValid
+                                ? root.replayCursorCoordinate
+                                : (root.boatTrack.length ? root.boatTrack[root.boatTrack.length-1] : QtPositioning.coordinate()))
+                            : (root.vehicle ? root.vehicle.coordinate : QtPositioning.coordinate())
                         visible: coordinate.isValid
                         anchorPoint.x: 18; anchorPoint.y: 18
                         sourceItem: Image {

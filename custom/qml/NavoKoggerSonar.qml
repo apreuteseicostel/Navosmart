@@ -13,6 +13,10 @@ Rectangle {
 
     property var chartSource: null
     property int selectedEpoch: -1
+    onSelectedEpochChanged: {
+        if (chartSource && chartSource.replayMode && selectedEpoch > 0 && plot.indexedColumns > 1)
+            chartSource.replayViewPosition = (selectedEpoch - 1) / (plot.indexedColumns - 1)
+    }
     property real selectedDepthM: NaN
     property bool dragToPan: false
     // Each overlay has its own visibility state, timer and reveal tab.
@@ -145,6 +149,13 @@ Rectangle {
         sonar: root.chartSource
     }
 
+    Connections {
+        target: plot
+        function onViewChanged() {
+            if (root.chartSource && root.chartSource.replayMode)
+                root.chartSource.replayViewPosition = plot.position
+        }
+    }
     NavoKoggerEpochPlotItem {
         id: plot
         objectName: "koggerNativeOriginalEpochViewB"
