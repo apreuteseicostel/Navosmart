@@ -33,6 +33,30 @@ Item {
     readonly property bool verifiedLanOnline: lanService.online || root.cameraConnected
         || (sonar.connected && (!sonar.udp || sonar.dataAlive))
     property int settingsStartTab: 0
+    // Safety: the virtual lab must never take over a running boat operation.
+    readonly property bool offlineLabAllowed: !root.actionActive && !root.missionBusy &&
+        !root.awaitingMissionStart && !sonar.recording &&
+        !(root.vehicle && root.vehicle.armed)
+    function openOfflineLab() {
+        if (!offlineLabAllowed) {
+            root.lastNavigationStatus="Offline Lab indisponibil: oprește operațiunile active și dezarmează H743."
+            return false
+        }
+        root.activePage=14
+        root.lastNavigationStatus="LAB SIMULAT • datele nu sunt salvate în Bălțile mele."
+        return true
+    }
+    function openLabRecording(url) {
+        if (!offlineLabAllowed || !url || !String(url).length) return false
+        // Reuse the proven read-only production replay path. It disconnects
+        // the sonar transport and prevents live controls while replayMode=true.
+        var opened=sonar.startReplay(url)
+        if (opened) {
+            root.activePage=10
+            root.lastNavigationStatus="OFFLINE • Replay Kogger, fără comenzi H743."
+        } else root.lastNavigationStatus="Nu am putut deschide înregistrarea .klf."
+        return opened
+    }
     property bool networkStartupLoaded: false
     property bool sonarStartupEnabled: true
     NavoConnectivity {
@@ -53,7 +77,7 @@ Item {
         if((!automatic || root.sonarStartupEnabled) && !sonar.replayMode && !sonar.connected && sonar.port>0 && sonar.port<=65535 && (sonar.udp || sonar.host.length))sonar.connectSonar()
         if(!cameraEthernet.connected && cameraEthernet.port>0 && cameraEthernet.port<=65535 && (cameraEthernet.udp || cameraEthernet.host.length))cameraEthernet.connectCamera()
     }
-    readonly property string activePageName: ["HARTA","SONAR PiP","MISIUNI","PUNCTE PESCUIT","BALȚILE MELE","CAMERA","SETARI","3D","NĂDIRE","SIGURANȚĂ","SONAR PRO B V2","JURNAL","HĂRȚI OFFLINE","SONAR PRO KGR"][activePage] || "HARTA"
+    readonly property string activePageName: ["HARTA","SONAR PiP","MISIUNI","PUNCTE PESCUIT","BALȚILE MELE","CAMERA","SETARI","3D","NĂDIRE","SIGURANȚĂ","SONAR PRO B V2","JURNAL","HĂRȚI OFFLINE","SONAR PRO KGR","OFFLINE LAB"][activePage] || "HARTA"
     implicitWidth: 1280
     implicitHeight: 720
 
@@ -676,6 +700,13 @@ Item {
         }
     }
     property var battery: vehicle && vehicle.batteries.count > 0 ? vehicle.batteries.get(0) : null
+    // Dashboard 4S pack voltage is measured H743/QGC telemetry, never an
+    // inferred state-of-charge percentage or an estimate from current.
+    readonly property real batteryVoltage: battery && battery.voltage
+        && battery.voltage.rawValue !== undefined && battery.voltage.rawValue !== null
+        ? Number(battery.voltage.rawValue) : NaN
+    readonly property bool batteryVoltageValid: root.linkAlive
+        && isFinite(root.batteryVoltage) && root.batteryVoltage > 0 && root.batteryVoltage <= 20
     property var waypointNames: persistence.waypointNames
     readonly property real depthM: isFinite(sonar.depthM) ? sonar.depthM : ((sonar.echoFresh || sonar.replayMode) ? sonar.processedBottomDepthM : NaN)
     readonly property real waterTempC: sonar.waterTempC
@@ -764,6 +795,57 @@ Item {
     property bool hopperStatusExpanded: false
     property bool mapFullscreen: false
     property bool headingOverlayOpen: false
+    // First prefer measured PWM *outputs* from the H743 SERVO_OUTPUT_RAW
+    // stream: these reflect actual actuator drive, but not hatch position.
+    // The Lua hopper mask and app request are display-only fallbacks.
+    function outputIndicatesOpen(pwm, closedUs, openUs) {
+        var v=Number(pwm), closed=Number(closedUs), opened=Number(openUs)
+        if (!isFinite(v) || v<800 || v>2200 || !isFinite(closed)
+                || !isFinite(opened) || Math.abs(opened-closed)<80) return false
+        return opened>closed ? v>=(opened+closed)/2 : v<=(opened+closed)/2
+    }
+    readonly property bool visualLeftHopperOpen: root.linkAlive && !sonar.replayMode &&
+        (h743Telemetry.hopperLeftUs>0
+         ? root.outputIndicatesOpen(h743Telemetry.hopperLeftUs,hopperSettings.leftClosed,hopperSettings.leftOpen)
+         : (h743Telemetry.hopperStateValid && (h743Telemetry.capabilities & 8))
+            ? (h743Telemetry.hopperMask & 1)!==0 : hopperBridge.leftOpen)
+    readonly property bool visualRightHopperOpen: root.linkAlive && !sonar.replayMode &&
+        (h743Telemetry.hopperRightUs>0
+         ? root.outputIndicatesOpen(h743Telemetry.hopperRightUs,hopperSettings.rightClosed,hopperSettings.rightOpen)
+         : (h743Telemetry.hopperStateValid && (h743Telemetry.capabilities & 8))
+            ? (h743Telemetry.hopperMask & 2)!==0 : hopperBridge.rightOpen)
+    // On this G20 setup RC7/RC16 signal native ArduPilot relays. Their PWM
+    // reports switch intent, not Relay contact position or lamp current.
+    function lightRcDemand(channel) {
+        if (!root.linkAlive || sonar.replayMode || !g20Controller.lastFrameMs
+                || !g20Controller.channels || g20Controller.channels.length < channel)
+            return false
+        var pwm = Number(g20Controller.channels[channel - 1])
+        return isFinite(pwm) && pwm >= 1800 && pwm <= 2100
+    }
+    readonly property bool visualHeadlightRequest:
+        !h743Telemetry.lightsValid && root.lightRcDemand(7)
+    readonly property bool visualPositionLightsRequest:
+        !h743Telemetry.lightsValid && root.lightRcDemand(16)
+    readonly property bool visualHeadlightReported:
+        root.linkAlive && !sonar.replayMode && h743Telemetry.lightsValid && h743Telemetry.headlightOn
+    readonly property bool visualPositionLightsReported:
+        root.linkAlive && !sonar.replayMode && h743Telemetry.lightsValid && h743Telemetry.positionLightsOn
+    // This is a display-only warning policy, NOT the physical RGB output.
+    readonly property bool visualWaterAlarm: root.linkAlive && !sonar.replayMode
+        && h743Telemetry.waterValid && h743Telemetry.waterDetected
+    readonly property bool visualTemperatureCritical: root.linkAlive && !sonar.replayMode
+        && ((h743Telemetry.temperatureValid && h743Telemetry.batteryTempC >= safetyManager.criticalTempC)
+            || (environmentSettings.alertsEnabled && h743Telemetry.interiorValid
+                && h743Telemetry.interiorTempC >= environmentSettings.temperatureLimit))
+    readonly property bool visualTemperatureWarning: root.linkAlive && !sonar.replayMode
+        && h743Telemetry.temperatureValid && h743Telemetry.batteryTempC >= safetyManager.warningTempC
+    readonly property string boatVirtualRgbState:
+        (visualWaterAlarm || visualTemperatureCritical) ? "critical"
+        : visualTemperatureWarning ? "warning"
+        : (visualLeftHopperOpen || visualRightHopperOpen) ? "hopper"
+        : (root.linkAlive && h743Telemetry.waterValid && h743Telemetry.temperatureValid)
+            ? "normal" : "unknown"
     property var offlineRegion: ({})
     property var offlineViewRequest: null
     function openOfflineMaps(region) { offlineRegion=region;mapMaximized=false;activePage=12 }
@@ -904,10 +986,13 @@ Item {
     NavoH743Telemetry {
         id: h743Telemetry
         vehicle: root.vehicle
-        v3Profile: true // NAVO V3 receives only NV3* messages from H743
+        v3Profile: true // NAVO V3 receives NV3* sensors and passive SERVO_OUTPUT_RAW
+        leftHopperOutput: hopperSettings.leftOutput
+        rightHopperOutput: hopperSettings.rightOutput
     }
-    // Display-only priority: GPS_RAW_INT / GPS2_RAW yaw when valid and fresh;
-    // otherwise the H743's normal vehicle.heading. EKF/mode/failsafes untouched.
+    // UI priority: valid UM982 GNSS yaw -> EKF3-confirmed IST8310 compass
+    // fallback -> time-limited H743/EKF estimate (<=12s after absolute yaw).
+    // This selector does not alter EKF configuration, modes or failsafes.
     NavoGnssHeading {
         id: gnssHeading
         vehicle: root.vehicle
@@ -1527,7 +1612,7 @@ Item {
             }
             StatusPill { iconSource:"qrc:/qml/NavoSmart/icons/speed.svg"; title: "VITEZĂ"; value: vehicle && vehicle.groundSpeed ? Number(vehicle.groundSpeed.rawValue * 3.6).toFixed(1) + " km/h" : "--"; good: root.linkAlive && vehicle.groundSpeed && isFinite(Number(vehicle.groundSpeed.rawValue)) }
             StatusPill { iconSource:"qrc:/qml/NavoSmart/icons/target.svg"; title: "ȚINTĂ"; value: root.distanceToTarget > 0 ? Number(root.distanceToTarget).toFixed(0) + " m" : "--"; good: root.linkAlive && isFinite(root.distanceToTarget) && root.distanceToTarget > 0 }
-            StatusPill { pillWidth:82; iconSource:"qrc:/qml/NavoSmart/icons/battery.svg"; title: "BATERIE"; value: root.linkAlive && battery && battery.percentRemaining && isFinite(Number(battery.percentRemaining.rawValue)) && Number(battery.percentRemaining.rawValue)>=0 ? Number(battery.percentRemaining.rawValue).toFixed(0) + "%" : "--"; good: root.linkAlive && battery && battery.percentRemaining && Number(battery.percentRemaining.rawValue)>20; interactive:true; onClicked:dashboardDetails.showSection("battery") }
+            StatusPill { pillWidth:86; iconSource:"qrc:/qml/NavoSmart/icons/battery.svg"; title: "BATERIE"; value: root.batteryVoltageValid ? root.batteryVoltage.toFixed(2) + " V" : "--"; good: root.batteryVoltageValid; interactive:true; onClicked:dashboardDetails.showSection("battery") }
             TemperaturePill {
                 pillWidth: 96
                 batteryValid: root.linkAlive && h743Telemetry.connected && h743Telemetry.temperatureValid && isFinite(h743Telemetry.batteryTempC)
@@ -1547,6 +1632,13 @@ Item {
                 rollDeg: root.rollDeg
                 pitchDeg: root.pitchDeg
                 expanded: false
+                leftHopperOpen: root.visualLeftHopperOpen
+                rightHopperOpen: root.visualRightHopperOpen
+                headlightOn: root.visualHeadlightReported
+                positionLightsOn: root.visualPositionLightsReported
+                headlightRequested: root.visualHeadlightRequest
+                positionLightsRequested: root.visualPositionLightsRequest
+                virtualRgbState: root.boatVirtualRgbState
                 onToggleRequested: root.headingOverlayOpen = !root.headingOverlayOpen
             }
         }
@@ -1658,7 +1750,15 @@ Item {
                     GnssLine { name: "Sursă orientare"; value: gnssHeading.headingSource }
                     Rectangle { Layout.fillWidth: true; height: 1; color: "#174e68" }
                     GnssLine { name: "Heading GNSS dual-antenă"; value: gnssHeading.gpsYawValid ? Number(gnssHeading.gpsYawDeg).toFixed(2) + "°" : "--" }
-                    GnssLine { name: "Heading H743 (rezervă)"; value: root.vehicle && root.vehicle.heading && root.linkAlive && isFinite(Number(root.vehicle.heading.rawValue)) ? Number(root.vehicle.heading.rawValue).toFixed(2) + "°" : "--" }
+                    GnssLine { name: "Busolă externă / IST8310"; value: gnssHeading.compassFallbackActive ? Number(gnssHeading.selectedHeadingDeg).toFixed(2) + "° (EKF3)" : "--" }
+                    GnssLine { name: "H743 / EKF (estimare)"; value: root.vehicle && root.vehicle.heading && root.linkAlive && isFinite(Number(root.vehicle.heading.rawValue)) ? Number(root.vehicle.heading.rawValue).toFixed(2) + "°" : "--" }
+                    GnssLine { name: "Rezervă magnetică"; value: gnssHeading.compassHealthy ? "Magnetometru HEALTHY" : "Indisponibil / nevalidat" }
+                    GnssLine { name: "EKF3 yaw source"; value: gnssHeading.ekfYawStatus }
+                    Label { Layout.fillWidth: true; text: gnssHeading.compassIdentity; color: "#a9d9ed"; font.pixelSize: 11; wrapMode: Text.WordWrap }
+                    Label { Layout.fillWidth: true; text: gnssHeading.compassUseStatus; color: "#a9d9ed"; font.pixelSize: 11; wrapMode: Text.WordWrap }
+                    Label { Layout.fillWidth: true; text: gnssHeading.compassPriorityStatus; color: "#a9d9ed"; font.pixelSize: 11; wrapMode: Text.WordWrap }
+                    Label { Layout.fillWidth: true; text: gnssHeading.compassStatus; color: gnssHeading.compassFallbackActive ? "#31d6a5" : "#ffd166"; font.pixelSize: 11; wrapMode: Text.WordWrap }
+                    Label { Layout.fillWidth: true; text: gnssHeading.parameterReadStatus; color: "#9cc4d7"; font.pixelSize: 10; wrapMode: Text.WordWrap }
                     GnssLine { name: "Vechime orientare GNSS"; value: gnssHeading.gpsYawValid ? String(gnssHeading.gpsYawAgeMs) + " ms" : "--" }
                     Label { Layout.fillWidth: true; text: gnssHeading.headingDetail; color: gnssHeading.gpsYawValid ? "#31d6a5" : "#ffd166"; wrapMode: Text.WordWrap; font.pixelSize: 11 }
                     Rectangle { Layout.fillWidth: true; height: 1; color: "#174e68" }
@@ -1681,6 +1781,19 @@ Item {
                     }
                     RowLayout {
                         Layout.fillWidth: true
+                        Button {
+                            objectName: "gnssCompassEkfRefresh"
+                            text: gnssHeading.parameterRefreshPending ? "Se citește…" : "Reverifică busola și EKF3"
+                            enabled: root.linkAlive && !!root.vehicle && !gnssHeading.parameterRefreshPending
+                            implicitHeight: 34
+                            onClicked: gnssHeading.requestDiagnosticParameters()
+                            background: Rectangle { radius: 9; color: "#103044"; border.color: "#20d9ed" }
+                            contentItem: Label {
+                                text: parent.text; color: parent.enabled ? "#20d9ed" : "#7598a8"
+                                font.pixelSize: 11; horizontalAlignment: Text.AlignHCenter
+                                verticalAlignment: Text.AlignVCenter; elide: Text.ElideRight
+                            }
+                        }
                         Item { Layout.fillWidth: true }
                         Button {
                             text: "Verifică GPS"
@@ -1689,7 +1802,7 @@ Item {
                                 if (!root.vehicle) gnssDiagnostic.checkResult = "H743 nu este conectat. Verifică MAVLink."
                                 else if (!root.vehicle.gps) gnssDiagnostic.checkResult = "H743 conectat, dar nu raportează GPS. Verifică UART, alimentarea UM982 și SERIALx_PROTOCOL."
                                 else if (Number(root.vehicle.gps.lock.rawValue) < 3) gnssDiagnostic.checkResult = "GPS raportat, fără fix 3D. Verifică antenele și vizibilitatea cerului."
-                                else if (!gnssHeading.gpsYawValid) gnssDiagnostic.checkResult = "GPS are fix, dar nu există GPS yaw valid de la antenele duale. Momentan orientarea bărcii folosește H743 ca rezervă. Verifică GPS1_TYPE=25, EK3_SRC1_YAW și antenele."
+                                else if (!gnssHeading.gpsYawValid) gnssDiagnostic.checkResult = "Yaw GNSS dual-antenă invalid. Sursă curentă: " + gnssHeading.headingSource + ". " + gnssHeading.compassStatus + ". Verifică GPS1_TYPE=25 și antenele."
                                 else gnssDiagnostic.checkResult = "Orientare GNSS validă (" + gnssHeading.headingSource + "): " + Number(gnssHeading.gpsYawDeg).toFixed(2) + "°. Identitatea fizică UM982 se validează separat."
                             }
                             background: Rectangle { radius: 9; color: "#103044"; border.color: "#20d9ed" }
@@ -1732,7 +1845,7 @@ Item {
         }
     }
 
-    NavoHeadingCompass { id:headingCompassOverlay; visible:root.headingOverlayOpen && root.activePage !== 10 && root.activePage !== 13; expanded:true; width:260; height:260; anchors.top:header.bottom; anchors.right:parent.right; anchors.topMargin:12; anchors.rightMargin:88; z:6000; headingDeg:root.headingDeg; headingSource:root.headingSource; waypointBearingDeg:root.waypointBearingDeg; rollDeg:root.rollDeg; pitchDeg:root.pitchDeg; onToggleRequested:root.headingOverlayOpen=false }
+    NavoHeadingCompass { id:headingCompassOverlay; visible:root.headingOverlayOpen && root.activePage !== 10 && root.activePage !== 13; expanded:true; width:260; height:260; anchors.top:header.bottom; anchors.right:parent.right; anchors.topMargin:12; anchors.rightMargin:88; z:6000; headingDeg:root.headingDeg; headingSource:root.headingSource; waypointBearingDeg:root.waypointBearingDeg; rollDeg:root.rollDeg; pitchDeg:root.pitchDeg; leftHopperOpen:root.visualLeftHopperOpen; rightHopperOpen:root.visualRightHopperOpen; headlightOn:root.visualHeadlightReported; positionLightsOn:root.visualPositionLightsReported; headlightRequested:root.visualHeadlightRequest; positionLightsRequested:root.visualPositionLightsRequest; virtualRgbState:root.boatVirtualRgbState; onToggleRequested:root.headingOverlayOpen=false }
 
     Rectangle {
         id: sidebar
@@ -1807,7 +1920,8 @@ Item {
             Accessible.role: Accessible.Pane
             Accessible.name: status === Loader.Ready ? "Pagina " + root.activePageName : "Se încarcă pagina"
             anchors.fill: parent; anchors.margins: (root.activePage === 10 || root.activePage === 13) ? 0 : 10
-            sourceComponent: root.activePage === 12 ? offlineMapsPage :
+            sourceComponent: root.activePage === 14 ? offlineLabPage :
+                             root.activePage === 12 ? offlineMapsPage :
                              root.activePage === 11 ? journalPage :
                              root.activePage === 0 ? mapPage :
                              root.activePage === 10 ? sonarProPage :
@@ -2991,18 +3105,14 @@ Item {
             Rectangle { anchors.fill:parent; radius:8; color:root.panel; border.color:root.line }
             RowLayout {
                 anchors.fill:parent; anchors.margins:root.responsiveMargin; spacing:root.responsiveGap
-                ColumnLayout {
+                ScrollView {
                     Layout.fillWidth:true; Layout.fillHeight:true; Layout.preferredWidth:1
+                    clip:true
+                    contentWidth:availableWidth
                     NavoFailsafePanel {
-                        Layout.fillWidth:true
-                        Layout.alignment:Qt.AlignTop
+                        width:parent.width
                         controller:failsafeController
                     }
-                    Label {
-                        Layout.fillWidth:true; wrapMode:Text.WordWrap; color:root.muted; font.pixelSize:11
-                        text:"Link G20: HOLD după timpul configurat. GPS: așteaptă recuperarea; HOME/RTL este cerut numai după revenirea unei poziții GPS valide."
-                    }
-                    Item { Layout.fillHeight:true }
                 }
                 Rectangle {
                     Layout.fillWidth:true; Layout.fillHeight:true; Layout.preferredWidth:1
@@ -3083,6 +3193,7 @@ Item {
                 boatTrack: sonar.replayMode ? replayMapping.trackCoordinates :
                     (sonarMapping.trackCoordinates.length ? sonarMapping.trackCoordinates :
                      root.coordinatesFromSonarSamples(sonarMapping.rawSamples))
+                nativeSurfaceMesh: root.displayNativeSurfaceMesh
                 fishingSpots: sonar.replayMode ? [] : root.fishingSpotsController.fishingSpots
                 fishDetections: sonar.replayMode ? [] : root.fishDetections
                 onOpenSonarRequested: root.activePage = 10
@@ -3119,13 +3230,26 @@ Item {
     }
 
     Component {
+        id: offlineLabPage
+        NavoOfflineLab {
+            anchors.fill:parent
+            onReplayFileSelected:function(fileUrl){root.openLabRecording(fileUrl)}
+            onCloseRequested:{root.settingsStartTab=1;root.activePage=6}
+        }
+    }
+
+    Component {
         id: settingsPage
         NavoSettingsV3 {
             anchors.fill: parent
             backupStore: persistence
+            offlineLabAllowed:root.offlineLabAllowed
+            onOfflineLabRequested:root.openOfflineLab()
             backupAllowed: !root.actionActive && !(root.vehicle && root.vehicle.armed) && !sonar.recording
             backupStartupStatus: typeof navoBackupStartupStatus === "undefined" ? "" : navoBackupStartupStatus
             vehicleConnected:root.linkAlive && !!root.vehicle
+            virtualRgbStatus: root.boatVirtualRgbState
+            physicalRgbDiagnostic: "Citește NAVO RGB în MAVLink Messages; nu există feedback electric de la WS2811."
             connectivity:connectivityController
             lanDiagnostics:lanService
             selectedTab:root.settingsStartTab
